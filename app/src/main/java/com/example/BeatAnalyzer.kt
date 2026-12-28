@@ -1,0 +1,1616 @@
+package com.example
+
+import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.net.Uri
+import java.io.File
+import java.io.FileInputStream
+import java.nio.ByteOrder
+import java.util.concurrent.CancellationException
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+data class DetectedOnset(
+    val timeMs: Long,
+    val strength: Float,
+    val bassRatio: Float,
+    val midRatio: Float,
+    val highRatio: Float,
+    val centroidNorm: Float,
+    val sustainMs: Long = 0L,
+    val source: NoteSource = NoteSource.MELODY,
+    val melodyScore: Float = 0.5f,
+    val drumScore: Float = 0.2f,
+    val pitchHz: Float = 0f,
+    val pitchConfidence: Float = 0f,
+    val harmonicRatio: Float = 0.5f,
+    val spectralFlatness: Float = 0.3f,
+    val isChordLike: Boolean = false,
+    val polyPitchCount: Int = 1,
+    val salience: Float = 0.5f,
+    val isLegatoTransition: Boolean = false,
+    val localProminence: Float = 0.5f,
+    val confidence: Float = 0.7f,
+)
+
+data class AnalysisResult(
+    val bpm: Float,
+    val durationMs: Long,
+    val onsets: List<DetectedOnset>,
+    val beatGridMs: List<Long>,
+    val waveformPeaks: List<Float>,
+    val bpmConfidence: Float = 0.7f,
+)
+
+/**
+ * BeatAnalyzer v6 — Universal Melody Detection System dengan Normalisasi Adaptif Lokal & Debug Data:
+ *
+ * Perbaikan akar masalah v6:
+ * 1. Normalisasi energi & ambang onset LOKAL (rolling window ±2.5 detik) sehingga intro piano/gitar lembut,
+ *    verse pelan, interlude, dan solo senyap TIDAK lagi terhapus oleh puncak reff/chorus yang lebih keras!
+ * 2. Tidak menolak melodi di atas bass/kick berat di chorus: membedakan kick vs nada melodi memakai
+ *    stabilitas harmonik & puncak CQT ter-whitening, bukan rasio energi sub-bass kaku.
+ * 3. Mendukung bass melodis solo (D2..G3) ketika tidak ada instrumen lead di atasnya.
+ * 4. Menghitung `localProminence` & `confidence` (0..1) untuk setiap onset dan menyimpannya bersama
+ *    `AudioDebugData` (waveform, spektrogram 24-pita, kontur pitch, kurva keyakinan, & status aktif).
+ * 5. Nol penggeseran grid BPM palsu: semua timestamp berasal langsung dari posisi serangan audio asli.
+ */
+class BeatAnalyzer {
+
+    companion object {
+        private const val TARGET_RATE = 11025
+        private const val FFT_SIZE = 1024
+        private const val HOP_SIZE = 256
+        private const val MAX_WAVEFORM_BUCKETS = 320
+        private const val MAX_DEBUG_COLS = 260
+        private const val CODEC_TIMEOUT_US = 8_000L
+        private const val MIN_BPM = 62f
+        private const val MAX_BPM = 192f
+        private const val MELODY_ACTIVE_SUPPRESS_MS = 750L
+        private const val MIN_MELODY_GAP_MS = 70L
+        private const val MIN_LEGATO_GAP_MS = 125L
+        private const val MIN_DRUM_GAP_MS = 110L
+    }
+
+    /** Data debug terakhir dari panggilan analyzeTrack / analyzeMonoSamples */
+    var lastDebugData: AudioDebugData? = null
+        private set
+
+    private val hannWindow = FloatArray(FFT_SIZE) { i ->
+        (0.5f - 0.5f * cos(2.0 * PI * i / (FFT_SIZE - 1))).toFloat()
+    }
+    private val cosTable = FloatArray(FFT_SIZE / 2)
+    private val sinTable = FloatArray(FFT_SIZE / 2)
+
+    init {
+        for (i in 0 until FFT_SIZE / 2) {
+            val angle = -2.0 * PI * i / FFT_SIZE
+            cosTable[i] = cos(angle).toFloat()
+            sinTable[i] = sin(angle).toFloat()
+        }
+    }
+
+    fun analyzeTrack(
+        context: Context,
+        track: TrackInfo,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (Float, String) -> Unit = { _, _ -> },
+    ): AnalysisResult {
+        return analyzeTrackWithDebug(context, track, isCancelled, onProgress).first
+    }
+
+    fun analyzeTrackWithDebug(
+        context: Context,
+        track: TrackInfo,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (Float, String) -> Unit = { _, _ -> },
+    ): Pair<AnalysisResult, AudioDebugData> {
+        if (isCancelled()) throw CancellationException("Analisis dibatalkan")
+        onProgress(0.04f, "Tahap 1/6: Menyiapkan dekoder audio...")
+
+        val waveformRaw = ArrayList<Float>(512)
+        val rawFrames: ArrayList<MelodyDetector.SpectralFrame>
+        var detectedDurationMs = track.durationMs
+        var effRate = TARGET_RATE
+
+        val filePath = track.filePath
+        if (filePath != null && File(filePath).exists() && filePath.endsWith(".wav", ignoreCase = true)) {
+            val res = decodeWavDownsampled(File(filePath), waveformRaw, isCancelled) { p ->
+                onProgress(0.04f + p * 0.54f, "Tahap 1/6: Menganalisis spektrum seluruh lagu...")
+            }
+            rawFrames = res.first
+            detectedDurationMs = res.second
+            effRate = res.third
+        } else {
+            val uri = track.uriString?.let { Uri.parse(it) }
+            val res = decodeWithMediaCodecDownsampled(context, filePath, uri, waveformRaw, isCancelled) { p ->
+                onProgress(0.04f + p * 0.54f, "Tahap 1/6: Mendekode audio & bank semitone...")
+            }
+            rawFrames = res.first
+            detectedDurationMs = max(detectedDurationMs, res.second)
+            effRate = res.third
+        }
+
+        if (isCancelled()) throw CancellationException("Analisis dibatalkan")
+        val pair = finalizeAnalysisWithDebug(
+            rawFrames = rawFrames,
+            waveformRaw = waveformRaw,
+            durationMs = detectedDurationMs,
+            effRate = effRate,
+            fallbackBpm = track.bpm.takeIf { it > 0f } ?: 120f,
+            isCancelled = isCancelled,
+            onProgress = onProgress,
+        )
+        lastDebugData = pair.second
+        return pair
+    }
+
+    /**
+     * Entry point DSP murni (tanpa Context Android) untuk pengujian menyeluruh
+     * terhadap intro lembut, piano tanpa drum, terompet, gitar, interlude, tempo cepat/lambat, dan full-band.
+     */
+    fun analyzeMonoSamples(
+        samples: FloatArray,
+        sampleRate: Int,
+        isCancelled: () -> Boolean = { false },
+    ): AnalysisResult {
+        val sr = sampleRate.coerceAtLeast(4000)
+        val stride = (sr / TARGET_RATE).coerceAtLeast(1)
+        val effRate = sr.toDouble() / stride
+        val windowCenterOffsetMs = ((FFT_SIZE * 370.0) / effRate).toLong()
+
+        val real = FloatArray(FFT_SIZE)
+        val imag = FloatArray(FFT_SIZE)
+        val prevMag = FloatArray(FFT_SIZE / 2)
+        val prevSemitone = FloatArray(MelodyDetector.SEMITONE_COUNT)
+        val ring = FloatArray(FFT_SIZE)
+        var ringPos = 0
+        var hopAccum = 0
+        var downCount = 0L
+        var acc = 0f
+        var accCount = 0
+        var prevRms = 0f
+
+        val frames = ArrayList<MelodyDetector.SpectralFrame>((samples.size / (stride * HOP_SIZE)) + 16)
+        val waveformRaw = ArrayList<Float>(512)
+        var peakBucket = 0f
+        val bucketSize = max(1, (samples.size / stride) / 320)
+        var bucketCount = 0
+
+        for (i in samples.indices) {
+            if ((i and 8191) == 0 && isCancelled()) throw CancellationException("Analisis dibatalkan")
+            acc += samples[i]
+            accCount++
+            if (accCount >= stride) {
+                val mono = acc / accCount
+                acc = 0f
+                accCount = 0
+
+                val a = abs(mono)
+                if (a > peakBucket) peakBucket = a
+                bucketCount++
+                if (bucketCount >= bucketSize) {
+                    waveformRaw.add(peakBucket)
+                    peakBucket = 0f
+                    bucketCount = 0
+                }
+
+                ring[ringPos] = mono
+                ringPos = (ringPos + 1) and (FFT_SIZE - 1)
+                hopAccum++
+                downCount++
+
+                if (hopAccum >= HOP_SIZE) {
+                    hopAccum = 0
+                    val endMs = ((downCount * 1000.0) / effRate).toLong()
+                    val centerMs = (endMs - windowCenterOffsetMs).coerceAtLeast(0L)
+                    val ff = computeSpectralFrame(
+                        ring, ringPos, real, imag, prevMag, prevSemitone, prevRms, effRate.toInt(), centerMs
+                    )
+                    prevRms = ff.rms
+                    frames.add(ff)
+                }
+            }
+        }
+        if (bucketCount > 0) waveformRaw.add(peakBucket)
+
+        val durationMs = ((samples.size * 1000.0) / sr).toLong()
+        val pair = finalizeAnalysisWithDebug(
+            rawFrames = frames,
+            waveformRaw = waveformRaw,
+            durationMs = durationMs,
+            effRate = effRate.toInt(),
+            fallbackBpm = 120f,
+            isCancelled = isCancelled,
+        )
+        lastDebugData = pair.second
+        return pair.first
+    }
+
+    private fun finalizeAnalysisWithDebug(
+        rawFrames: List<MelodyDetector.SpectralFrame>,
+        waveformRaw: List<Float>,
+        durationMs: Long,
+        effRate: Int,
+        fallbackBpm: Float,
+        isCancelled: () -> Boolean,
+        onProgress: (Float, String) -> Unit = { _, _ -> },
+    ): Pair<AnalysisResult, AudioDebugData> {
+        if (rawFrames.isEmpty()) {
+            val emptyResult = AnalysisResult(
+                bpm = fallbackBpm,
+                durationMs = max(durationMs, 30_000L),
+                onsets = emptyList(),
+                beatGridMs = emptyList(),
+                waveformPeaks = emptyList(),
+                bpmConfidence = 0f,
+            )
+            val emptyDebug = AudioDebugData(
+                durationMs = emptyResult.durationMs,
+                spectrogramCols = 0,
+                spectrogramBands = MelodyDetector.DEBUG_SPEC_BANDS,
+                spectrogramMinHz = MelodyDetector.DEBUG_SPEC_MIN_HZ,
+                spectrogramMaxHz = MelodyDetector.DEBUG_SPEC_MAX_HZ,
+                spectrogramValues = FloatArray(0),
+                contourTimesMs = LongArray(0),
+                contourPitchHz = FloatArray(0),
+                contourConfidence = FloatArray(0),
+                melodyActive = BooleanArray(0),
+            )
+            return emptyResult to emptyDebug
+        }
+
+        val hopMs = (HOP_SIZE * 1000.0 / effRate.coerceAtLeast(4000)).toFloat()
+
+        onProgress(0.64f, "Tahap 2/6: Memisahkan melodi harmonik vs drum...")
+        val hpss = MelodyDetector.computeHpssScores(rawFrames)
+
+        if (isCancelled()) throw CancellationException("Analisis dibatalkan")
+        onProgress(0.72f, "Tahap 3/6: Melacak pitch & kontur melodi...")
+        val contourHz = MelodyDetector.trackMelodyContour(rawFrames)
+
+        if (isCancelled()) throw CancellationException("Analisis dibatalkan")
+        onProgress(0.82f, "Tahap 4/6: Deteksi adaptif intro, reff, interlude & solo...")
+        val onsets = pickUniversalMelodyEvents(rawFrames, hpss, contourHz, hopMs, isCancelled)
+
+        if (isCancelled()) throw CancellationException("Analisis dibatalkan")
+        onProgress(0.92f, "Tahap 5/6: Menyelaraskan tempo visual & data debug...")
+        val (estimatedBpm, confidence) = estimateBpmAccurate(rawFrames, hopMs, isCancelled)
+        val totalDuration = max(durationMs, rawFrames.last().timeMs + 400L)
+        val beatGrid = buildBeatGrid(rawFrames, onsets, estimatedBpm, confidence, totalDuration)
+        val waveformPeaks = downsampleWaveform(waveformRaw, MAX_WAVEFORM_BUCKETS)
+
+        val debugData = buildDebugData(rawFrames, hpss, contourHz, onsets, waveformPeaks, totalDuration)
+
+        if (isCancelled()) throw CancellationException("Analisis dibatalkan")
+        onProgress(0.97f, "Tahap 6/6: Validasi & penyusunan chart 5 jalur...")
+
+        return AnalysisResult(
+            bpm = estimatedBpm,
+            durationMs = totalDuration,
+            onsets = onsets,
+            beatGridMs = beatGrid,
+            waveformPeaks = waveformPeaks,
+            bpmConfidence = confidence,
+        ) to debugData
+    }
+
+    private fun buildDebugData(
+        frames: List<MelodyDetector.SpectralFrame>,
+        hpss: Array<MelodyDetector.HpssFrameScores>,
+        contourHz: FloatArray,
+        onsets: List<DetectedOnset>,
+        waveformPeaks: List<Float>,
+        durationMs: Long,
+    ): AudioDebugData {
+        val n = frames.size
+        val bands = MelodyDetector.DEBUG_SPEC_BANDS
+        val cols = min(MAX_DEBUG_COLS, n).coerceAtLeast(1)
+        val specValues = FloatArray(cols * bands)
+        val contourTimes = LongArray(cols)
+        val contourPitch = FloatArray(cols)
+        val contourConf = FloatArray(cols)
+        val melodyActive = BooleanArray(cols)
+        val melodicOnsets = onsets.filter { it.source.isMelodic }
+
+        var maxSpecVal = 0.01f
+        for (c in 0 until cols) {
+            val s = (c.toLong() * n / cols).toInt()
+            val e = (((c + 1).toLong() * n / cols).toInt()).coerceAtLeast(s + 1).coerceAtMost(n)
+            var bestPitch = 0f
+            var bestConf = 0f
+            var midTime = frames[(s + e - 1) / 2].timeMs
+
+            for (b in 0 until bands) {
+                var peak = 0f
+                for (i in s until e) {
+                    val v = frames[i].debugBands[b]
+                    if (v > peak) peak = v
+                }
+                specValues[c * bands + b] = peak
+                if (peak > maxSpecVal) maxSpecVal = peak
+            }
+
+            for (i in s until e) {
+                val p = contourHz[i]
+                val cf = frames[i].pitchConfidence
+                if (p > 0f && cf >= bestConf) {
+                    bestPitch = p
+                    bestConf = cf
+                }
+            }
+            contourTimes[c] = midTime
+            contourPitch[c] = bestPitch
+            contourConf[c] = max(bestConf, hpss[(s + e - 1) / 2].tonalStability * 0.7f).coerceIn(0f, 1f)
+            melodyActive[c] = melodicOnsets.isNotEmpty() && isMelodyActiveAt(midTime, melodicOnsets, 550L)
+        }
+
+        // Normalisasi kontras spektrogram agar intro lembut tetap terlihat jelas di heatmap
+        val invMax = 1f / maxSpecVal
+        for (i in specValues.indices) {
+            val norm = (specValues[i] * invMax).coerceIn(0f, 1f)
+            specValues[i] = sqrt(norm)
+        }
+
+        return AudioDebugData(
+            durationMs = durationMs,
+            spectrogramCols = cols,
+            spectrogramBands = bands,
+            spectrogramMinHz = MelodyDetector.DEBUG_SPEC_MIN_HZ,
+            spectrogramMaxHz = MelodyDetector.DEBUG_SPEC_MAX_HZ,
+            spectrogramValues = specValues,
+            contourTimesMs = contourTimes,
+            contourPitchHz = contourPitch,
+            contourConfidence = contourConf,
+            melodyActive = melodyActive,
+            onsets = onsets,
+            waveformPeaks = waveformPeaks,
+            validation = null,
+        )
+    }
+
+    private fun decodeWavDownsampled(
+        file: File,
+        waveformOut: ArrayList<Float>,
+        isCancelled: () -> Boolean,
+        onProgress: (Float) -> Unit,
+    ): Triple<ArrayList<MelodyDetector.SpectralFrame>, Long, Int> {
+        val frames = ArrayList<MelodyDetector.SpectralFrame>(2048)
+        val real = FloatArray(FFT_SIZE)
+        val imag = FloatArray(FFT_SIZE)
+        val prevMag = FloatArray(FFT_SIZE / 2)
+        val prevSemitone = FloatArray(MelodyDetector.SEMITONE_COUNT)
+        val ring = FloatArray(FFT_SIZE)
+        var ringPos = 0
+        var hopAccum = 0
+        var downCount = 0L
+        var prevRms = 0f
+
+        var sampleRate = 22050
+        var channels = 1
+        var bitsPerSample = 16
+        var dataBytes = (file.length() - 44L).coerceAtLeast(0L)
+
+        FileInputStream(file).use { fis ->
+            val header = ByteArray(44)
+            if (fis.read(header) == 44) {
+                channels = ((header[22].toInt() and 0xFF) or ((header[23].toInt() and 0xFF) shl 8)).coerceAtLeast(1)
+                sampleRate = (
+                    (header[24].toInt() and 0xFF) or
+                        ((header[25].toInt() and 0xFF) shl 8) or
+                        ((header[26].toInt() and 0xFF) shl 16) or
+                        ((header[27].toInt() and 0xFF) shl 24)
+                    ).coerceAtLeast(8000)
+                bitsPerSample = ((header[34].toInt() and 0xFF) or ((header[35].toInt() and 0xFF) shl 8)).coerceAtLeast(8)
+                val parsedData = (
+                    (header[40].toLong() and 0xFFL) or
+                        ((header[41].toLong() and 0xFFL) shl 8) or
+                        ((header[42].toLong() and 0xFFL) shl 16) or
+                        ((header[43].toLong() and 0xFFL) shl 24)
+                    )
+                if (parsedData in 1L..file.length()) dataBytes = parsedData
+            }
+
+            val bytesPerSample = (bitsPerSample / 8).coerceAtLeast(1)
+            val frameBytes = bytesPerSample * channels
+            val totalSrcFrames = (dataBytes / frameBytes).coerceAtLeast(1L)
+            val durationMs = (totalSrcFrames * 1000L) / sampleRate
+            val stride = (sampleRate / TARGET_RATE).coerceAtLeast(1)
+            val effRate = sampleRate.toDouble() / stride
+            val windowCenterOffsetMs = ((FFT_SIZE * 370.0) / effRate).toLong()
+
+            val chunk = ByteArray(16384)
+            var bytesReadTotal = 0L
+            var peakBucket = 0f
+            val totalDownSamples = max(1L, totalSrcFrames / stride)
+            val bucketSize = max(1L, totalDownSamples / 640L)
+            var bucketCount = 0L
+            var lastEmit = 0L
+            var acc = 0f
+            var accCount = 0
+
+            while (true) {
+                if (isCancelled()) throw CancellationException("Analisis dibatalkan")
+                val read = fis.read(chunk)
+                if (read <= 0) break
+                bytesReadTotal += read
+
+                val framesInChunk = read / frameBytes
+                var f = 0
+                while (f < framesInChunk) {
+                    val base = f * frameBytes
+                    val monoSrc = if (bitsPerSample == 16) {
+                        var chSum = 0f
+                        for (c in 0 until channels) {
+                            val pos = base + c * 2
+                            val lo = chunk[pos].toInt() and 0xFF
+                            val hi = chunk[pos + 1].toInt()
+                            chSum += ((hi shl 8) or lo).toShort().toInt() / 32768f
+                        }
+                        chSum / channels
+                    } else {
+                        ((chunk[base].toInt() and 0xFF) - 128) / 128f
+                    }
+                    acc += monoSrc
+                    accCount++
+                    if (accCount >= stride) {
+                        val mono = acc / accCount
+                        acc = 0f
+                        accCount = 0
+
+                        val a = abs(mono)
+                        if (a > peakBucket) peakBucket = a
+                        bucketCount++
+                        if (bucketCount >= bucketSize) {
+                            waveformOut.add(peakBucket)
+                            peakBucket = 0f
+                            bucketCount = 0L
+                        }
+
+                        ring[ringPos] = mono
+                        ringPos = (ringPos + 1) and (FFT_SIZE - 1)
+                        hopAccum++
+                        downCount++
+
+                        if (hopAccum >= HOP_SIZE) {
+                            hopAccum = 0
+                            val endMs = ((downCount * 1000.0) / effRate).toLong()
+                            val centerMs = (endMs - windowCenterOffsetMs).coerceAtLeast(0L)
+                            val ff = computeSpectralFrame(
+                                ring, ringPos, real, imag, prevMag, prevSemitone, prevRms, effRate.toInt(), centerMs
+                            )
+                            prevRms = ff.rms
+                            frames.add(ff)
+                        }
+                    }
+                    f++
+                }
+                if (bytesReadTotal - lastEmit >= 131072L) {
+                    lastEmit = bytesReadTotal
+                    onProgress((bytesReadTotal.toFloat() / dataBytes.coerceAtLeast(1L)).coerceIn(0f, 1f))
+                }
+            }
+            if (bucketCount > 0L) waveformOut.add(peakBucket)
+            return Triple(frames, durationMs, effRate.toInt())
+        }
+    }
+
+    private fun decodeWithMediaCodecDownsampled(
+        context: Context,
+        filePath: String?,
+        uri: Uri?,
+        waveformOut: ArrayList<Float>,
+        isCancelled: () -> Boolean,
+        onProgress: (Float) -> Unit,
+    ): Triple<ArrayList<MelodyDetector.SpectralFrame>, Long, Int> {
+        val frames = ArrayList<MelodyDetector.SpectralFrame>(3072)
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        var sampleRate = 44100
+        var channels = 2
+        var durationUs = 0L
+
+        try {
+            when {
+                filePath != null && File(filePath).exists() -> extractor.setDataSource(filePath)
+                uri != null -> extractor.setDataSource(context, uri, null)
+                else -> return Triple(frames, 0L, TARGET_RATE)
+            }
+
+            var audioTrackIndex = -1
+            var selectedFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/")) {
+                    audioTrackIndex = i
+                    selectedFormat = fmt
+                    break
+                }
+            }
+            if (audioTrackIndex < 0 || selectedFormat == null) {
+                return Triple(frames, 0L, TARGET_RATE)
+            }
+
+            extractor.selectTrack(audioTrackIndex)
+            val mime = selectedFormat.getString(MediaFormat.KEY_MIME) ?: return Triple(frames, 0L, TARGET_RATE)
+            sampleRate = if (selectedFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                selectedFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+            } else 44100
+            channels = if (selectedFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                selectedFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+            } else 2
+            durationUs = if (selectedFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                selectedFormat.getLong(MediaFormat.KEY_DURATION)
+            } else 0L
+
+            var stride = (sampleRate / TARGET_RATE).coerceAtLeast(1)
+            var effRate = sampleRate.toDouble() / stride
+            var windowCenterOffsetMs = ((FFT_SIZE * 370.0) / effRate).toLong()
+
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(selectedFormat, null, null, 0)
+            codec.start()
+
+            val real = FloatArray(FFT_SIZE)
+            val imag = FloatArray(FFT_SIZE)
+            val prevMag = FloatArray(FFT_SIZE / 2)
+            val prevSemitone = FloatArray(MelodyDetector.SEMITONE_COUNT)
+            val ring = FloatArray(FFT_SIZE)
+            var ringPos = 0
+            var hopAccum = 0
+            var tempShorts = ShortArray(4096)
+            var acc = 0f
+            var accCount = 0
+            var prevRms = 0f
+            var streamOriginPtsUs = -1L
+            var decodedFrames = 0L
+            var maxEndMs = 0L
+
+            val bufferInfo = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var peakBucket = 0f
+            val estDownSamples = max(1L, ((if (durationUs > 0L) durationUs else 180_000_000L) * effRate.toLong()) / 1_000_000L)
+            val bucketSize = max(1L, estDownSamples / 640L)
+            var bucketCount = 0L
+            var lastProgressMs = 0L
+
+            while (!outputDone) {
+                if (isCancelled()) throw CancellationException("Analisis dibatalkan")
+
+                if (!inputDone) {
+                    val inIdx = codec.dequeueInputBuffer(CODEC_TIMEOUT_US)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(
+                                    inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                inputDone = true
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+
+                val outIdx = codec.dequeueOutputBuffer(bufferInfo, CODEC_TIMEOUT_US)
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val outFmt = codec.outputFormat
+                    if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                        sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
+                    }
+                    if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                        channels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                    }
+                    stride = (sampleRate / TARGET_RATE).coerceAtLeast(1)
+                    effRate = sampleRate.toDouble() / stride
+                    windowCenterOffsetMs = ((FFT_SIZE * 370.0) / effRate).toLong()
+                    acc = 0f
+                    accCount = 0
+                    if (frames.isEmpty()) decodedFrames = 0L
+                } else if (outIdx >= 0) {
+                    val outBuf = codec.getOutputBuffer(outIdx)
+                    if (outBuf != null && bufferInfo.size > 0) {
+                        if (streamOriginPtsUs < 0L) {
+                            streamOriginPtsUs = bufferInfo.presentationTimeUs.coerceAtLeast(0L)
+                        }
+                        val ptsMs = ((bufferInfo.presentationTimeUs - streamOriginPtsUs).coerceAtLeast(0L)) / 1000.0
+                        val sampleClockMs = (decodedFrames * 1000.0) / sampleRate
+                        // Gunakan jam sampel PCM monotonik agar bebas jitter paket MP3;
+                        // hanya resinkronisasi bila PTS benar-benar melompat > 45ms (mis. gap/padding).
+                        val bufStartMs = if (abs(ptsMs - sampleClockMs) > 45.0) {
+                            decodedFrames = ((ptsMs * sampleRate) / 1000.0).toLong().coerceAtLeast(0L)
+                            ptsMs
+                        } else {
+                            sampleClockMs
+                        }
+
+                        outBuf.position(bufferInfo.offset)
+                        outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                        outBuf.order(ByteOrder.LITTLE_ENDIAN)
+                        val shortBuf = outBuf.asShortBuffer()
+                        val remaining = shortBuf.remaining()
+                        if (remaining > tempShorts.size) {
+                            tempShorts = ShortArray(remaining)
+                        }
+                        shortBuf.get(tempShorts, 0, remaining)
+                        val frameCount = remaining / channels
+
+                        var f = 0
+                        while (f < frameCount) {
+                            val base = f * channels
+                            val monoSrc = if (channels >= 2) {
+                                (tempShorts[base].toInt() + tempShorts[base + 1].toInt()) / 65536f
+                            } else {
+                                tempShorts[base].toInt() / 32768f
+                            }
+                            acc += monoSrc
+                            accCount++
+
+                            if (accCount >= stride) {
+                                val mono = acc / accCount
+                                acc = 0f
+                                accCount = 0
+
+                                val absVal = abs(mono)
+                                if (absVal > peakBucket) peakBucket = absVal
+                                bucketCount++
+                                if (bucketCount >= bucketSize) {
+                                    waveformOut.add(peakBucket)
+                                    peakBucket = 0f
+                                    bucketCount = 0L
+                                }
+
+                                ring[ringPos] = mono
+                                ringPos = (ringPos + 1) and (FFT_SIZE - 1)
+                                hopAccum++
+
+                                if (hopAccum >= HOP_SIZE) {
+                                    hopAccum = 0
+                                    val offsetInsideBufMs = (f * 1000.0) / sampleRate
+                                    val trueEndMs = (bufStartMs + offsetInsideBufMs).toLong()
+                                    val centerMs = (trueEndMs - windowCenterOffsetMs).coerceAtLeast(0L)
+                                    if (trueEndMs > maxEndMs) maxEndMs = trueEndMs
+                                    val ff = computeSpectralFrame(
+                                        ring, ringPos, real, imag, prevMag, prevSemitone, prevRms, effRate.toInt(), centerMs
+                                    )
+                                    prevRms = ff.rms
+                                    frames.add(ff)
+                                }
+                            }
+                            f++
+                        }
+                        decodedFrames += frameCount
+
+                        val currentMs = bufferInfo.presentationTimeUs / 1000L
+                        if (durationUs > 0L && currentMs - lastProgressMs >= 450L) {
+                            lastProgressMs = currentMs
+                            onProgress((bufferInfo.presentationTimeUs.toFloat() / durationUs).coerceIn(0f, 1f))
+                        }
+                    }
+                    codec.releaseOutputBuffer(outIdx, false)
+                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        outputDone = true
+                    }
+                }
+            }
+            if (bucketCount > 0L) waveformOut.add(peakBucket)
+            val totalDurationMs = max(durationUs / 1000L, maxEndMs)
+            return Triple(frames, totalDurationMs, effRate.toInt())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            return Triple(frames, durationUs / 1000L, TARGET_RATE)
+        } finally {
+            try { codec?.stop() } catch (_: Exception) {}
+            try { codec?.release() } catch (_: Exception) {}
+            try { extractor.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun computeSpectralFrame(
+        ring: FloatArray,
+        ringPos: Int,
+        real: FloatArray,
+        imag: FloatArray,
+        prevMag: FloatArray,
+        prevSemitone: FloatArray,
+        prevRms: Float,
+        sampleRate: Int,
+        timeMs: Long,
+    ): MelodyDetector.SpectralFrame {
+        var energySum = 0f
+        val mask = FFT_SIZE - 1
+        for (i in 0 until FFT_SIZE) {
+            val s = ring[(ringPos + i) and mask]
+            energySum += s * s
+            real[i] = s * hannWindow[i]
+            imag[i] = 0f
+        }
+        val rms = sqrt(energySum / FFT_SIZE)
+
+        fftRadix2(real, imag)
+
+        val half = FFT_SIZE / 2
+        val binHz = sampleRate.toFloat() / FFT_SIZE
+        val magSpec = FloatArray(half)
+        val semitoneBins = FloatArray(MelodyDetector.SEMITONE_COUNT)
+        val debugBands = FloatArray(MelodyDetector.DEBUG_SPEC_BANDS)
+
+        val dLogMin = ln(MelodyDetector.DEBUG_SPEC_MIN_HZ)
+        val dLogSpan = ln(MelodyDetector.DEBUG_SPEC_MAX_HZ) - dLogMin
+
+        var subBassPwr = 0f
+        var lowMidPwr = 0f
+        var melodyPwr = 0f
+        var midHighPwr = 0f
+        var highAirPwr = 0f
+        var bassPwr = 0f
+        var midPwr = 0f
+        var highPwr = 0f
+
+        var melodyFlux = 0f
+        var drumFlux = 0f
+        var broadbandFlux = 0f
+
+        var logSum = 0.0
+        var arithSum = 0.0
+        var melodyBinCount = 0
+        var top1 = 0f
+        var top2 = 0f
+        var top3 = 0f
+        var top4 = 0f
+        var weightedFreq = 0f
+        var magTotal = 0f
+        var harmWeightedFreq = 0f
+        var harmMagTotal = 0f
+
+        val ln12Inv = 12.0 / ln(2.0)
+
+        for (k in 1 until half) {
+            val re = real[k]
+            val im = imag[k]
+            val mag = sqrt(re * re + im * im)
+            val pwr = mag * mag
+            val logMag = ln(1f + mag * 6f)
+            magSpec[k] = logMag
+            val diff = logMag - prevMag[k]
+            val freq = k * binHz
+
+            if (freq in MelodyDetector.DEBUG_SPEC_MIN_HZ..MelodyDetector.DEBUG_SPEC_MAX_HZ) {
+                val bIdx = (((ln(freq) - dLogMin) / dLogSpan) * MelodyDetector.DEBUG_SPEC_BANDS)
+                    .toInt().coerceIn(0, MelodyDetector.DEBUG_SPEC_BANDS - 1)
+                if (logMag > debugBands[bIdx]) debugBands[bIdx] = logMag
+            }
+
+            if (diff > 0f) {
+                when {
+                    freq < 185f -> {
+                        drumFlux += diff * 1.45f
+                        broadbandFlux += diff * 1.15f
+                    }
+                    freq <= 3600f -> {
+                        val mw = if (freq in 230f..2400f) 1.38f else 1.02f
+                        melodyFlux += diff * mw
+                        broadbandFlux += diff * 1.10f
+                    }
+                    else -> {
+                        drumFlux += diff * 1.15f
+                        broadbandFlux += diff * 0.65f
+                    }
+                }
+            }
+            prevMag[k] = logMag
+
+            // Proyeksi ke 65-semitone bank (D2=MIDI 38 .. F#7=MIDI 102)
+            if (freq in 70f..3100f) {
+                val midi = 69.0 + ln12Inv * ln(freq / 440.0)
+                val sIdx = (midi - MelodyDetector.BASE_MIDI + 0.5).toInt()
+                if (sIdx in 0 until MelodyDetector.SEMITONE_COUNT) {
+                    if (logMag > semitoneBins[sIdx]) semitoneBins[sIdx] = logMag
+                }
+            }
+
+            when {
+                freq < 175f -> subBassPwr += pwr
+                freq <= 3600f -> {
+                    melodyPwr += pwr
+                    if (freq < 420f) lowMidPwr += pwr else midHighPwr += pwr
+
+                    val safeMag = mag.coerceAtLeast(1e-5f)
+                    logSum += ln(safeMag)
+                    arithSum += safeMag
+                    melodyBinCount++
+
+                    if (mag > top1) { top4 = top3; top3 = top2; top2 = top1; top1 = mag }
+                    else if (mag > top2) { top4 = top3; top3 = top2; top2 = mag }
+                    else if (mag > top3) { top4 = top3; top3 = mag }
+                    else if (mag > top4) { top4 = mag }
+
+                    harmWeightedFreq += freq * pwr
+                    harmMagTotal += pwr
+                }
+                else -> highAirPwr += pwr
+            }
+
+            when {
+                freq < 240f -> bassPwr += pwr
+                freq < 1800f -> midPwr += pwr
+                else -> highPwr += pwr
+            }
+            if (freq in 65f..4800f) {
+                weightedFreq += freq * mag
+                magTotal += mag
+            }
+        }
+
+        // Perubahan positif pada bank 65-semitone (menangkap petikan arpeggio di atas senar berdengung, biola, flute, sax, piano/gitar lembut!)
+        var salienceFlux = 0f
+        for (i in 0 until MelodyDetector.SEMITONE_COUNT) {
+            val cur = semitoneBins[i]
+            val delta = cur - prevSemitone[i]
+            if (delta > 0.09f) {
+                salienceFlux += delta * MelodyDetector.melodyRegisterWeights[i]
+            }
+            prevSemitone[i] = cur
+        }
+        salienceFlux *= 0.64f
+
+        val spectralFlatness = if (melodyBinCount > 4 && arithSum > 1e-4) {
+            val geoMean = exp(logSum / melodyBinCount)
+            val ariMean = arithSum / melodyBinCount
+            (geoMean / ariMean).toFloat().coerceIn(0f, 1f)
+        } else 0.5f
+
+        val mMagSum = arithSum.toFloat().coerceAtLeast(1e-4f)
+        val tonalPeakRatio = ((top1 + top2 + top3 + top4) / mMagSum).coerceIn(0f, 1f)
+
+        val allowLowSoloBass = (midHighPwr < subBassPwr * 0.25f) && spectralFlatness < 0.44f
+        val poly = if (rms >= 0.005f &&
+            (melodyPwr > subBassPwr * 0.09f || (lowMidPwr > subBassPwr * 0.20f && spectralFlatness < 0.50f) || allowLowSoloBass)
+        ) {
+            MelodyDetector.extractHarmonicPolyphony(
+                semitoneBins = semitoneBins,
+                magSpectrum = magSpec,
+                binHz = binHz,
+                spectralFlatness = spectralFlatness,
+                allowLowSoloBass = allowLowSoloBass,
+            )
+        } else {
+            MelodyDetector.PolyExtraction(
+                salienceBins = FloatArray(MelodyDetector.SEMITONE_COUNT),
+                polyPitchesHz = FloatArray(MelodyDetector.MAX_POLY_PEAKS),
+                polySaliences = FloatArray(MelodyDetector.MAX_POLY_PEAKS),
+                polyCount = 0,
+                topPitchHz = 0f,
+                confidence = 0f,
+                isChordLike = false,
+                topVoiceDominance = 0f,
+                rawPeakEnergy = 0f,
+            )
+        }
+
+        var primaryPitchHz = poly.topPitchHz
+        var pitchConf = poly.confidence
+        // Jangan biarkan autocorrelation sinyal penuh (yang mengandung bass pengiring keras!)
+        // membajak pitch melodi utama turun ke register bass (< 175 Hz) atau melompat ke frekuensi palsu tinggi!
+        if (rms >= 0.007f && spectralFlatness < 0.58f && poly.polyCount <= 2 && poly.confidence < 0.45f) {
+            val (acHz, acConf) = MelodyDetector.estimatePitchAutocorr(ring, ringPos, sampleRate, maxHz = 1050f)
+            val acBlockedByMelody = !allowLowSoloBass && acHz < 175f && primaryPitchHz >= 180f && midHighPwr > subBassPwr * 0.14f
+            if (!acBlockedByMelody && acHz in 72f..1050f && acConf >= 0.46f) {
+                if (primaryPitchHz <= 0f) {
+                    primaryPitchHz = acHz
+                    pitchConf = acConf
+                } else {
+                    val semiDiff = abs(MelodyDetector.hzToMidi(acHz) - MelodyDetector.hzToMidi(primaryPitchHz))
+                    when {
+                        semiDiff <= 1.5f -> {
+                            primaryPitchHz = acHz
+                            pitchConf = max(pitchConf, acConf)
+                        }
+                        poly.polyCount == 1 && semiDiff <= 10f && acConf > pitchConf + 0.18f && !(acHz < 175f && !allowLowSoloBass) -> {
+                            primaryPitchHz = acHz
+                            pitchConf = acConf
+                        }
+                        else -> Unit
+                    }
+                }
+            }
+        }
+
+        val energyRise = max(0f, rms - prevRms) * 14f
+        val totalBroadFlux = broadbandFlux + energyRise
+
+        val centroidHz = if (magTotal > 1e-4f) weightedFreq / magTotal else 700f
+        val centroidNorm = ((ln(centroidHz.coerceIn(75f, 4200f)) - ln(75f)) /
+            (ln(4200f) - ln(75f))).coerceIn(0f, 1f)
+        val harmCentroidHz = if (harmMagTotal > 1e-4f) harmWeightedFreq / harmMagTotal else centroidHz
+
+        val bSqrt = sqrt(bassPwr)
+        val mSqrt = sqrt(midPwr)
+        val hSqrt = sqrt(highPwr)
+        val bandSum = (bSqrt + mSqrt + hSqrt).coerceAtLeast(1e-4f)
+
+        return MelodyDetector.SpectralFrame(
+            timeMs = timeMs,
+            rms = rms,
+            subBassEnergy = sqrt(subBassPwr),
+            lowMidEnergy = sqrt(lowMidPwr),
+            melodyBandEnergy = sqrt(melodyPwr),
+            highAirEnergy = sqrt(highAirPwr),
+            melodyFlux = melodyFlux + max(0f, rms - prevRms) * 5.2f,
+            salienceFlux = salienceFlux,
+            drumFlux = drumFlux + max(0f, rms - prevRms) * 10f,
+            broadbandFlux = totalBroadFlux,
+            spectralFlatness = spectralFlatness,
+            tonalPeakRatio = tonalPeakRatio,
+            centroidNorm = centroidNorm,
+            bassRatio = bSqrt / bandSum,
+            midRatio = mSqrt / bandSum,
+            highRatio = hSqrt / bandSum,
+            semitoneBins = semitoneBins,
+            salienceBins = poly.salienceBins,
+            polyPitchesHz = poly.polyPitchesHz,
+            polySaliences = poly.polySaliences,
+            polyCount = poly.polyCount,
+            primaryPitchHz = primaryPitchHz,
+            pitchConfidence = pitchConf,
+            isChordLike = poly.isChordLike,
+            topVoiceDominance = poly.topVoiceDominance,
+            harmonicCentroidHz = harmCentroidHz,
+            rawPeakEnergy = poly.rawPeakEnergy,
+            debugBands = debugBands,
+        )
+    }
+
+    /**
+     * Seleksi event melodi adaptif lokal:
+     * - Tidak lagi membuang intro/interlude/solo lembut akibat dominasi energi chorus global!
+     * - Membedakan nada melodi di atas bass/kick berat vs hantaman kick murni menggunakan stabilitas harmonik.
+     * - Menangkap serangan tajam (Pass A), perubahan pitch legato (Pass B), dan fallback drum saat jeda melodi (Pass C).
+     */
+    private fun pickUniversalMelodyEvents(
+        frames: List<MelodyDetector.SpectralFrame>,
+        hpss: Array<MelodyDetector.HpssFrameScores>,
+        contourHz: FloatArray,
+        hopMs: Float,
+        isCancelled: () -> Boolean,
+    ): List<DetectedOnset> {
+        val n = frames.size
+        if (n < 6) return emptyList()
+
+        val melodyPrefix = FloatArray(n + 1)
+        val drumPrefix = FloatArray(n + 1)
+        val rmsPrefix = FloatArray(n + 1)
+        val melEnergyPrefix = FloatArray(n + 1)
+        val mSample = FloatArray(n)
+        val dSample = FloatArray(n)
+        val rmsSample = FloatArray(n)
+
+        var maxRms = 0.01f
+        var maxMelodyEnergy = 0.01f
+
+        for (i in 0 until n) {
+            val f = frames[i]
+            val m = hpss[i].melodyActivation
+            val d = hpss[i].drumActivation
+            melodyPrefix[i + 1] = melodyPrefix[i] + m
+            drumPrefix[i + 1] = drumPrefix[i] + d
+            rmsPrefix[i + 1] = rmsPrefix[i] + f.rms
+            melEnergyPrefix[i + 1] = melEnergyPrefix[i] + max(f.melodyBandEnergy, f.lowMidEnergy * 0.8f)
+            mSample[i] = m
+            dSample[i] = d
+            rmsSample[i] = f.rms
+            if (f.rms > maxRms) maxRms = f.rms
+            if (f.melodyBandEnergy > maxMelodyEnergy) maxMelodyEnergy = f.melodyBandEnergy
+        }
+        mSample.sort()
+        dSample.sort()
+        rmsSample.sort()
+
+        val mP98 = mSample[(n * 0.98f).toInt().coerceIn(0, n - 1)].coerceAtLeast(0.06f)
+        val dP98 = dSample[(n * 0.98f).toInt().coerceIn(0, n - 1)].coerceAtLeast(0.06f)
+        // Ambang sunyi absolut yang rendah agar intro/interlude lembut (-26 dBFS) tetap terdeteksi!
+        val noiseFloor = max(0.0042f, min(rmsSample[(n * 0.12f).toInt().coerceIn(0, n - 1)] * 2.2f, maxRms * 0.025f))
+
+        val onsetRadius = max(5, (280f / hopMs).toInt())
+        val sectionRadius = max(18, (2200f / hopMs).toInt()) // ±2.2s konteks bagian lagu (intro/verse/reff/solo)
+
+        val melodyEvents = ArrayList<DetectedOnset>(n / 5)
+        val drumEvents = ArrayList<DetectedOnset>(n / 8)
+        var lastMelodyMs = -MIN_MELODY_GAP_MS
+        var lastMelodySustainMs = 0L
+        var lastMelodyPitchHz = 0f
+
+        // Pass A: Serangan melodi adaptif lokal (bekerja pada intro lembut maupun chorus keras!)
+        for (i in 2 until n - 2) {
+            if ((i and 255) == 0 && isCancelled()) throw CancellationException("Analisis dibatalkan")
+            val f = frames[i]
+            if (f.timeMs < 110L || f.rms < noiseFloor) continue
+
+            val mAct = hpss[i].melodyActivation
+            if (mAct < hpss[i - 1].melodyActivation || mAct < hpss[i + 1].melodyActivation) continue
+            if (mAct <= hpss[i - 2].melodyActivation && mAct <= hpss[i + 2].melodyActivation) continue
+
+            val wStart = max(0, i - onsetRadius)
+            val wEnd = min(n - 1, i + onsetRadius)
+            val mMean = (melodyPrefix[wEnd + 1] - melodyPrefix[wStart]) / (wEnd - wStart + 1)
+
+            val sStart = max(0, i - sectionRadius)
+            val sEnd = min(n - 1, i + sectionRadius)
+            val sLen = (sEnd - sStart + 1).coerceAtLeast(1)
+            val sectionMelMean = (melEnergyPrefix[sEnd + 1] - melEnergyPrefix[sStart]) / sLen
+            val sectionActMean = (melodyPrefix[sEnd + 1] - melodyPrefix[sStart]) / sLen
+            val localFloorRef = max(sectionActMean * 0.44f, mP98 * 0.012f)
+            val mThresh = max(mMean * 1.32f + localFloorRef, mP98 * 0.016f)
+
+            val hScore = hpss[i].harmonicRatio
+            val preFrame1 = frames[max(0, i - 1)]
+            val preFrame2 = frames[max(0, i - 2)]
+            val preFrame3 = frames[max(0, i - 3)]
+            val bodyFrame = frames[min(n - 1, i + 1)]
+            val sustainFrame = frames[min(n - 1, i + 2)]
+            val tailFrame = frames[min(n - 1, i + 3)]
+            val preMelEnergy = min(preFrame1.melodyBandEnergy, preFrame2.melodyBandEnergy)
+            val preMelAvg = (preFrame1.melodyBandEnergy + preFrame2.melodyBandEnergy + preFrame3.melodyBandEnergy) / 3f
+            val preLowMid = min(preFrame1.lowMidEnergy, preFrame2.lowMidEnergy)
+            val peakMelEnergy = max(f.melodyBandEnergy, max(bodyFrame.melodyBandEnergy, sustainFrame.melodyBandEnergy))
+            val peakLowMid = max(f.lowMidEnergy, max(bodyFrame.lowMidEnergy, sustainFrame.lowMidEnergy))
+            val bodyTonality = max(1f - bodyFrame.spectralFlatness, 1f - sustainFrame.spectralFlatness)
+            val peakPitchConf = max(f.pitchConfidence, max(bodyFrame.pitchConfidence, sustainFrame.pitchConfidence))
+            val localEnergyOk = peakMelEnergy >= max(sectionMelMean * 0.34f, 0.04f)
+
+            // Deteksi kenaikan energi melodi sejati (termasuk petikan arpeggio baru per-semitone di atas senar berdengung!)
+            // sambil tetap menolak ekor nada yang meluruh, vibrato, atau hantaman kick di sela-sela not gitar.
+            val hasNewSemitonePluck = f.salienceFlux >= 0.24f && peakPitchConf >= 0.32f &&
+                bodyTonality >= 0.44f && peakMelEnergy >= preMelAvg * 0.90f
+            val kickDominant = f.drumFlux > f.melodyFlux * 1.15f && peakMelEnergy < preMelAvg * 1.15f && !hasNewSemitonePluck
+            val melRising = !kickDominant && (
+                peakMelEnergy >= preMelEnergy * 1.15f ||
+                    (f.salienceFlux >= 0.32f && peakMelEnergy >= preMelAvg * 0.90f) ||
+                    hasNewSemitonePluck
+                )
+            val lowMidRising = peakLowMid >= preLowMid * 1.14f
+            // Cegah klik "note-OFF" maupun ekor pelepasan nada (mis. akhir terompet/synth yang memudar cepat)
+            val notNoteOffClick = max(sustainFrame.melodyBandEnergy, tailFrame.melodyBandEnergy) >=
+                max(preFrame2.melodyBandEnergy * 0.40f, f.melodyBandEnergy * 0.30f) ||
+                max(sustainFrame.lowMidEnergy, tailFrame.lowMidEnergy) >= f.lowMidEnergy * 0.32f
+
+            // Deteksi harmonik kuat agar melodi gitar/piano/vokal di rekaman full-band (di mana sub-bass/kick
+            // sering 2x–3x lebih besar dari pita mid!) TIDAK terhapus, sekaligus tetap menolak kick murni.
+            val subMax = max(f.subBassEnergy, bodyFrame.subBassEnergy)
+            val bestMelPitchNow = max(bodyFrame.primaryPitchHz, sustainFrame.primaryPitchHz)
+            val strongTonalAnchor = peakPitchConf >= 0.34f && hpss[i].tonalStability >= 0.32f &&
+                bestMelPitchNow >= 165f &&
+                melRising && f.melodyFlux >= f.drumFlux * 0.28f &&
+                peakMelEnergy >= subMax * 0.22f
+            val isMelodicBass = bestMelPitchNow in 72f..195f &&
+                peakPitchConf >= 0.52f && bodyTonality >= 0.62f && hpss[i].tonalStability >= 0.45f &&
+                lowMidRising && !kickDominant
+            val notPureKick = (peakMelEnergy >= subMax * 0.64f && melRising) || strongTonalAnchor || isMelodicBass
+            val notPureNoise = (hScore >= 0.30f || bodyTonality >= 0.44f || peakPitchConf >= 0.34f) &&
+                (max(bodyFrame.melodyBandEnergy, sustainFrame.melodyBandEnergy) >= bodyFrame.highAirEnergy * 0.44f || peakPitchConf >= 0.42f)
+            val isMelodicAttack = (f.melodyFlux >= f.drumFlux * 0.38f && melRising) ||
+                (hScore >= 0.44f && f.salienceFlux >= 0.28f && !kickDominant) ||
+                strongTonalAnchor ||
+                isMelodicBass
+
+            // Cegah nada tahan ber-vibrato / ekor pelepasan (terompet/biola/vokal/synth) memicu not palsu berulang
+            // pada pitch yang sama selama not sebelumnya masih berlangsung!
+            val candPitchNow = contourHz[min(n - 1, i + 1)].takeIf { it > 0f } ?: bodyFrame.primaryPitchHz
+            val insidePrevHoldWindow = (f.timeMs - lastMelodyMs) <= max(900L, lastMelodySustainMs + 180L)
+            val samePitchVibratoRipple = lastMelodyPitchHz > 0f && candPitchNow > 0f &&
+                (f.timeMs - lastMelodyMs) >= 120L && insidePrevHoldWindow &&
+                abs(MelodyDetector.hzToMidi(candPitchNow) - MelodyDetector.hzToMidi(lastMelodyPitchHz)) <= 1.25f &&
+                peakMelEnergy < preMelAvg * 1.30f && f.salienceFlux < 0.34f
+
+            if (mAct >= mThresh && localEnergyOk && notNoteOffClick && notPureKick && notPureNoise && isMelodicAttack && !samePitchVibratoRipple) {
+                val globalStrength = (mAct / mP98).coerceIn(0f, 1f)
+                val localProm = (mAct / max(mMean * 2.2f, mP98 * 0.05f)).coerceIn(0f, 1f)
+                // Gabung prominensi lokal + kekuatan global agar note intro lembut tetap bernilai layak!
+                val blendedStrength = max(globalStrength, localProm * 0.85f).coerceIn(0f, 1f)
+                val conf = (
+                    hScore * 0.30f +
+                        peakPitchConf * 0.32f +
+                        hpss[i].tonalStability * 0.20f +
+                        localProm * 0.18f
+                    ).coerceIn(0f, 1f)
+
+                val gapFromPrev = f.timeMs - lastMelodyMs
+                if (gapFromPrev < MIN_MELODY_GAP_MS) {
+                    val prev = melodyEvents.lastOrNull()
+                    if (prev != null && blendedStrength > prev.strength * 1.25f) {
+                        melodyEvents.removeAt(melodyEvents.lastIndex)
+                    } else {
+                        continue
+                    }
+                } else if (gapFromPrev < 120L) {
+                    val prev = melodyEvents.lastOrNull()
+                    if (prev != null && prev.strength < blendedStrength * 0.55f) {
+                        melodyEvents.removeAt(melodyEvents.lastIndex)
+                    }
+                }
+
+                val sustainMs = MelodyDetector.estimateMelodySustainMs(
+                    frames, hpss, contourHz, i, hopMs, max(sectionMelMean, maxMelodyEnergy * 0.10f)
+                )
+
+                var bestPitchHz = contourHz[i].takeIf { it > 0f } ?: f.primaryPitchHz
+                var bestPitchConf = f.pitchConfidence
+                var bestSalience = f.topVoiceDominance
+                for (k in 1..3) {
+                    val idx = i + k
+                    if (idx < n && frames[idx].pitchConfidence > bestPitchConf) {
+                        val cand = contourHz[idx].takeIf { it > 0f } ?: frames[idx].primaryPitchHz
+                        if (cand > 0f) {
+                            bestPitchHz = cand
+                            bestPitchConf = frames[idx].pitchConfidence
+                            bestSalience = max(bestSalience, frames[idx].topVoiceDominance)
+                        }
+                    }
+                }
+
+                val chordConfirmed = (f.isChordLike || bodyFrame.isChordLike) &&
+                    max(f.polyCount, bodyFrame.polyCount) >= 2 &&
+                    bestSalience < 0.78f
+
+                melodyEvents.add(
+                    DetectedOnset(
+                        timeMs = f.timeMs,
+                        strength = blendedStrength,
+                        bassRatio = f.bassRatio,
+                        midRatio = f.midRatio,
+                        highRatio = f.highRatio,
+                        centroidNorm = if (bestPitchConf >= 0.14f && bestPitchHz > 0f) {
+                            MelodyDetector.pitchHzToNorm(bestPitchHz)
+                        } else {
+                            f.centroidNorm
+                        },
+                        sustainMs = sustainMs,
+                        source = NoteSource.MELODY,
+                        melodyScore = hScore,
+                        drumScore = hpss[i].percussiveRatio,
+                        pitchHz = bestPitchHz,
+                        pitchConfidence = bestPitchConf,
+                        harmonicRatio = hScore,
+                        spectralFlatness = f.spectralFlatness,
+                        isChordLike = chordConfirmed,
+                        polyPitchCount = max(f.polyCount, bodyFrame.polyCount).coerceAtLeast(1),
+                        salience = bestSalience,
+                        isLegatoTransition = false,
+                        localProminence = localProm,
+                        confidence = conf,
+                    )
+                )
+                lastMelodyMs = f.timeMs
+                lastMelodySustainMs = sustainMs
+                if (bestPitchHz > 0f) lastMelodyPitchHz = bestPitchHz
+            }
+        }
+
+        // Pass B: Transisi melodi LEGATO adaptif lokal (biola, flute, saksofon, vokal/synth/solo halus)
+        var lastLegatoMs = -MIN_LEGATO_GAP_MS
+        var lastStablePitchHz = lastMelodyPitchHz
+        var i = 3
+        while (i < n - 3) {
+            if ((i and 255) == 0 && isCancelled()) throw CancellationException("Analisis dibatalkan")
+            val f = frames[i]
+            val cHz = contourHz[i]
+            val sStart = max(0, i - sectionRadius)
+            val sEnd = min(n - 1, i + sectionRadius)
+            val sectionMelMean = (melEnergyPrefix[sEnd + 1] - melEnergyPrefix[sStart]) / (sEnd - sStart + 1).coerceAtLeast(1)
+
+            if (cHz > 0f &&
+                f.rms >= noiseFloor &&
+                f.pitchConfidence >= 0.34f &&
+                f.spectralFlatness < 0.50f &&
+                max(f.melodyBandEnergy, f.lowMidEnergy * 0.9f) >= max(sectionMelMean * 0.38f, 0.045f) &&
+                (f.timeMs - lastLegatoMs) >= MIN_LEGATO_GAP_MS
+            ) {
+                val prevHz = contourHz[i - 1]
+                val nextHz = contourHz[i + 1]
+                val next2Hz = contourHz[i + 2]
+                if (prevHz > 0f && nextHz > 0f && next2Hz > 0f) {
+                    val curMidi = MelodyDetector.hzToMidi(cHz)
+                    val prevMidi = MelodyDetector.hzToMidi(prevHz)
+                    val nextMidi = MelodyDetector.hzToMidi(nextHz)
+                    val next2Midi = MelodyDetector.hzToMidi(next2Hz)
+
+                    // Hindari vibrato (<1.75 semitone), tetapi tangkap perpindahan nada legato nyata
+                    val jumpFromPrev = abs(curMidi - prevMidi)
+                    val stableAhead = abs(nextMidi - curMidi) <= 0.90f && abs(next2Midi - curMidi) <= 1.05f
+                    val farFromLastStable = lastStablePitchHz <= 0f ||
+                        abs(curMidi - MelodyDetector.hzToMidi(lastStablePitchHz)) >= 1.75f
+
+                    if (jumpFromPrev >= 1.75f && stableAhead && farFromLastStable) {
+                        if (!isCloseToExistingMelody(f.timeMs, melodyEvents, 115L)) {
+                            val sustainMs = MelodyDetector.estimateMelodySustainMs(
+                                frames, hpss, contourHz, i, hopMs, max(sectionMelMean, maxMelodyEnergy * 0.10f)
+                            )
+                            val conf = (f.pitchConfidence * 0.50f + hpss[i].tonalStability * 0.32f +
+                                (1f - f.spectralFlatness) * 0.18f).coerceIn(0.32f, 0.95f)
+                            val strength = (0.45f + f.pitchConfidence * 0.42f).coerceIn(0.38f, 0.92f)
+                            melodyEvents.add(
+                                DetectedOnset(
+                                    timeMs = f.timeMs,
+                                    strength = strength,
+                                    bassRatio = f.bassRatio,
+                                    midRatio = f.midRatio,
+                                    highRatio = f.highRatio,
+                                    centroidNorm = MelodyDetector.pitchHzToNorm(cHz),
+                                    sustainMs = sustainMs,
+                                    source = NoteSource.MELODY,
+                                    melodyScore = max(hpss[i].harmonicRatio, 0.62f),
+                                    drumScore = hpss[i].percussiveRatio,
+                                    pitchHz = cHz,
+                                    pitchConfidence = f.pitchConfidence,
+                                    harmonicRatio = hpss[i].harmonicRatio,
+                                    spectralFlatness = f.spectralFlatness,
+                                    isChordLike = false,
+                                    polyPitchCount = f.polyCount.coerceAtLeast(1),
+                                    salience = f.topVoiceDominance,
+                                    isLegatoTransition = true,
+                                    localProminence = 0.72f,
+                                    confidence = conf,
+                                )
+                            )
+                            lastLegatoMs = f.timeMs
+                            lastStablePitchHz = cHz
+                        }
+                    } else if (stableAhead) {
+                        lastStablePitchHz = cHz
+                    }
+                }
+            }
+            i++
+        }
+
+        melodyEvents.sortBy { it.timeMs }
+
+        // Pass C: Fallback drum (kick/snare/hi-hat) HANYA pada segmen tanpa melodi aktif
+        var lastDrumMs = -MIN_DRUM_GAP_MS
+        for (idx in 2 until n - 2) {
+            if ((idx and 255) == 0 && isCancelled()) throw CancellationException("Analisis dibatalkan")
+            val f = frames[idx]
+            if (f.timeMs < 110L || f.rms < noiseFloor * 1.4f) continue
+
+            val dAct = hpss[idx].drumActivation
+            if (dAct < hpss[idx - 1].drumActivation || dAct < hpss[idx + 1].drumActivation) continue
+            if (dAct <= hpss[idx - 2].drumActivation && dAct <= hpss[idx + 2].drumActivation) continue
+
+            val wStart = max(0, idx - onsetRadius)
+            val wEnd = min(n - 1, idx + onsetRadius)
+            val dMean = (drumPrefix[wEnd + 1] - drumPrefix[wStart]) / (wEnd - wStart + 1)
+            val dThresh = dMean * 1.38f + dP98 * 0.08f
+
+            if (dAct >= dThresh && (f.timeMs - lastDrumMs) >= MIN_DRUM_GAP_MS) {
+                val strength = (dAct / dP98).coerceIn(0f, 1f)
+                val localProm = (dAct / max(dMean * 2.1f, dP98 * 0.06f)).coerceIn(0f, 1f)
+                drumEvents.add(
+                    DetectedOnset(
+                        timeMs = f.timeMs,
+                        strength = max(strength, localProm * 0.78f).coerceIn(0f, 1f),
+                        bassRatio = f.bassRatio,
+                        midRatio = f.midRatio,
+                        highRatio = f.highRatio,
+                        centroidNorm = f.centroidNorm,
+                        sustainMs = 0L,
+                        source = NoteSource.DRUM,
+                        melodyScore = hpss[idx].harmonicRatio,
+                        drumScore = hpss[idx].percussiveRatio,
+                        pitchHz = 0f,
+                        pitchConfidence = 0f,
+                        harmonicRatio = hpss[idx].harmonicRatio,
+                        spectralFlatness = f.spectralFlatness,
+                        isChordLike = false,
+                        polyPitchCount = 1,
+                        salience = 0.25f,
+                        isLegatoTransition = false,
+                        localProminence = localProm,
+                        confidence = (hpss[idx].percussiveRatio * 0.42f + localProm * 0.36f).coerceIn(0f, 0.78f),
+                    )
+                )
+                lastDrumMs = f.timeMs
+            }
+        }
+
+        val merged = ArrayList<DetectedOnset>(melodyEvents.size + drumEvents.size / 2)
+        merged.addAll(melodyEvents)
+
+        if (melodyEvents.isEmpty()) {
+            merged.addAll(drumEvents)
+        } else {
+            val minDrumConf = if (melodyEvents.size <= 4) 0.36f else 0.48f
+            val minDrumStr = if (melodyEvents.size <= 4) 0.32f else 0.46f
+            for (drum in drumEvents) {
+                // Hanya tambahkan drum kuat saat melodi benar-benar tidak aktif (menghormati sustain panjang)
+                if (drum.confidence >= minDrumConf &&
+                    drum.strength >= minDrumStr &&
+                    !isMelodyActiveAt(drum.timeMs, melodyEvents, MELODY_ACTIVE_SUPPRESS_MS)
+                ) {
+                    merged.add(drum)
+                }
+            }
+        }
+
+        merged.sortBy { it.timeMs }
+        return merged
+    }
+
+    private fun isCloseToExistingMelody(
+        timeMs: Long,
+        melodyEvents: List<DetectedOnset>,
+        toleranceMs: Long,
+    ): Boolean {
+        for (e in melodyEvents) {
+            if (abs(e.timeMs - timeMs) <= toleranceMs) return true
+        }
+        return false
+    }
+
+    private fun isMelodyActiveAt(
+        timeMs: Long,
+        melodyEvents: List<DetectedOnset>,
+        windowMs: Long,
+    ): Boolean {
+        var lo = 0
+        var hi = melodyEvents.lastIndex
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (melodyEvents[mid].timeMs < timeMs) lo = mid + 1 else hi = mid - 1
+        }
+        val checkStart = (lo - 3).coerceAtLeast(0)
+        val checkEnd = (lo + 1).coerceAtMost(melodyEvents.lastIndex)
+        for (i in checkStart..checkEnd) {
+            val m = melodyEvents[i]
+            val start = m.timeMs - windowMs
+            val end = m.timeMs + max(windowMs, m.sustainMs + 350L)
+            if (timeMs in start..end) return true
+        }
+        return false
+    }
+
+    private fun fftRadix2(real: FloatArray, imag: FloatArray) {
+        val n = real.size
+        var j = 0
+        for (i in 1 until n) {
+            var bit = n shr 1
+            while ((j and bit) != 0) {
+                j = j xor bit
+                bit = bit shr 1
+            }
+            j = j xor bit
+            if (i < j) {
+                val tr = real[i]; real[i] = real[j]; real[j] = tr
+                val ti = imag[i]; imag[i] = imag[j]; imag[j] = ti
+            }
+        }
+        var len = 2
+        while (len <= n) {
+            val halfLen = len shr 1
+            val step = n / len
+            var i = 0
+            while (i < n) {
+                var tableIdx = 0
+                for (k in 0 until halfLen) {
+                    val c = cosTable[tableIdx]
+                    val s = sinTable[tableIdx]
+                    val uR = real[i + k]
+                    val uI = imag[i + k]
+                    val vR = real[i + k + halfLen] * c - imag[i + k + halfLen] * s
+                    val vI = real[i + k + halfLen] * s + imag[i + k + halfLen] * c
+                    real[i + k] = uR + vR
+                    imag[i + k] = uI + vI
+                    real[i + k + halfLen] = uR - vR
+                    imag[i + k + halfLen] = uI - vI
+                    tableIdx += step
+                }
+                i += len
+            }
+            len = len shl 1
+        }
+    }
+
+    private fun estimateBpmAccurate(
+        frames: List<MelodyDetector.SpectralFrame>,
+        hopMs: Float,
+        isCancelled: () -> Boolean,
+    ): Pair<Float, Float> {
+        if (frames.size < 40) return 120f to 0f
+
+        val minLag = max(4, ((60_000f / MAX_BPM) / hopMs).toInt())
+        val maxLag = min(frames.size / 2, ((60_000f / MIN_BPM) / hopMs).toInt())
+        if (maxLag <= minLag + 2) return 120f to 0f
+
+        val lagCount = maxLag - minLag + 1
+        val accumScores = FloatArray(lagCount)
+
+        val winLen = min(frames.size, 900)
+        val starts = if (frames.size <= winLen + 100) {
+            intArrayOf(0)
+        } else {
+            val maxStart = frames.size - winLen
+            intArrayOf(
+                (maxStart * 0.15f).toInt(),
+                (maxStart * 0.50f).toInt(),
+                (maxStart * 0.85f).toInt(),
+            )
+        }
+
+        val env = FloatArray(winLen)
+        for (start in starts) {
+            var mean = 0f
+            var energy = 0f
+            for (i in 0 until winLen) {
+                val f = frames[start + i]
+                env[i] = f.broadbandFlux
+                mean += f.broadbandFlux
+                energy += f.rms
+            }
+            mean /= winLen
+            val weight = (energy / winLen).coerceAtLeast(0.01f)
+            for (i in 0 until winLen) env[i] = max(0f, env[i] - mean)
+
+            for (lag in minLag..maxLag) {
+                if (lag % 8 == 0 && isCancelled()) throw CancellationException("Analisis dibatalkan")
+                var sum = 0f
+                val cnt = winLen - lag
+                if (cnt <= 0) continue
+                var i = 0
+                while (i < cnt) {
+                    sum += env[i] * env[i + lag]
+                    i++
+                }
+                accumScores[lag - minLag] += (sum / cnt) * weight
+            }
+        }
+
+        var meanScore = 0f
+        var bestIdx = 0
+        var bestScore = -1f
+        for (idx in 0 until lagCount) {
+            val lag = minLag + idx
+            val bpmAtLag = 60_000f / (lag * hopMs)
+            val prior = (1f - 0.10f * abs((bpmAtLag - 122f) / 70f)).coerceAtLeast(0.84f)
+            val s = accumScores[idx] * prior
+            accumScores[idx] = s
+            meanScore += s
+            if (s > bestScore) {
+                bestScore = s
+                bestIdx = idx
+            }
+        }
+        meanScore /= lagCount.coerceAtLeast(1)
+
+        var refinedLag = (minLag + bestIdx).toFloat()
+        if (bestIdx in 1 until (lagCount - 1)) {
+            val y1 = accumScores[bestIdx - 1]
+            val y2 = accumScores[bestIdx]
+            val y3 = accumScores[bestIdx + 1]
+            val denom = (y1 - 2f * y2 + y3)
+            if (abs(denom) > 1e-6f) {
+                val delta = (0.5f * (y1 - y3) / denom).coerceIn(-0.5f, 0.5f)
+                refinedLag += delta
+            }
+        }
+
+        var bpm = 60_000f / (refinedLag * hopMs)
+        while (bpm < 64f) bpm *= 2f
+        while (bpm > 190f) bpm /= 2f
+        val roundedBpm = ((bpm * 10f).toInt() / 10f)
+
+        val ratio = if (meanScore > 1e-6f) bestScore / meanScore else 1f
+        val confidence = ((ratio - 1.25f) / 1.85f).coerceIn(0f, 1f)
+        return roundedBpm to confidence
+    }
+
+    private fun buildBeatGrid(
+        frames: List<MelodyDetector.SpectralFrame>,
+        onsets: List<DetectedOnset>,
+        bpm: Float,
+        confidence: Float,
+        durationMs: Long,
+    ): List<Long> {
+        val beatMs = (60_000.0 / bpm.coerceIn(MIN_BPM, MAX_BPM))
+        val endMs = max(durationMs, frames.lastOrNull()?.timeMs ?: 0L)
+        val grid = ArrayList<Long>((endMs / beatMs).toInt() + 6)
+
+        if (onsets.isEmpty()) {
+            var t = 0.0
+            while (t <= endMs) {
+                grid.add(t.toLong())
+                t += beatMs
+            }
+            return grid
+        }
+
+        val sampleOnsets = onsets.take(80)
+        var bestPhase = sampleOnsets.first().timeMs % beatMs.toLong()
+        var bestScore = -1.0
+        val phaseSteps = 60
+        val window = beatMs * 0.12
+        for (s in 0 until phaseSteps) {
+            val phase = beatMs * s / phaseSteps.toDouble()
+            var score = 0.0
+            for (o in sampleOnsets) {
+                val dist = ((o.timeMs - phase) % beatMs + beatMs) % beatMs
+                val err = min(dist, beatMs - dist)
+                if (err < window) {
+                    val weight = o.strength * (if (o.source.isMelodic) 1.25 else 0.9)
+                    score += weight * (1.0 - err / window)
+                }
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestPhase = phase.toLong()
+            }
+        }
+
+        var onsetCursor = 0
+        var t = bestPhase.toDouble()
+        val snapLimit = if (confidence >= 0.45f) 28.0 else 42.0
+        val lockGain = if (confidence >= 0.45f) 0.35 else 0.55
+
+        while (t <= endMs) {
+            while (onsetCursor < onsets.size && onsets[onsetCursor].timeMs < t - snapLimit) {
+                onsetCursor++
+            }
+            var bestOnsetMs: Long? = null
+            var bestErr = snapLimit
+            var idx = onsetCursor
+            while (idx < onsets.size && onsets[idx].timeMs <= t + snapLimit) {
+                val err = abs(onsets[idx].timeMs - t)
+                if (err < bestErr && onsets[idx].strength >= 0.25f) {
+                    bestErr = err
+                    bestOnsetMs = onsets[idx].timeMs
+                }
+                idx++
+            }
+            val emitted = if (bestOnsetMs != null) {
+                val locked = t + (bestOnsetMs - t) * lockGain
+                t = locked
+                locked.toLong().coerceAtLeast(0L)
+            } else {
+                t.toLong().coerceAtLeast(0L)
+            }
+            if (grid.isEmpty() || emitted - grid.last() >= (beatMs * 0.45).toLong()) {
+                grid.add(emitted)
+            }
+            t += beatMs
+        }
+        return grid
+    }
+
+    private fun downsampleWaveform(raw: List<Float>, targetCount: Int): List<Float> {
+        if (raw.isEmpty()) return emptyList()
+        var globalMax = 0.01f
+        for (v in raw) if (v > globalMax) globalMax = v
+        if (raw.size <= targetCount) {
+            return raw.map { (it / globalMax).coerceIn(0f, 1f) }
+        }
+        val out = ArrayList<Float>(targetCount)
+        val step = raw.size.toFloat() / targetCount
+        for (i in 0 until targetCount) {
+            val s = (i * step).toInt()
+            val e = min(raw.size, ((i + 1) * step).toInt().coerceAtLeast(s + 1))
+            var m = 0f
+            for (j in s until e) if (raw[j] > m) m = raw[j]
+            out.add((m / globalMax).coerceIn(0f, 1f))
+        }
+        return out
+    }
+}
