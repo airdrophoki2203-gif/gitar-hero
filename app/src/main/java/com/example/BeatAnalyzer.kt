@@ -40,6 +40,9 @@ data class DetectedOnset(
     val isLegatoTransition: Boolean = false,
     val localProminence: Float = 0.5f,
     val confidence: Float = 0.7f,
+    val instrument: LeadInstrument = LeadInstrument.NONE,
+    val isFiller: Boolean = false,
+    val switchReason: String = "",
 )
 
 data class AnalysisResult(
@@ -49,20 +52,24 @@ data class AnalysisResult(
     val beatGridMs: List<Long>,
     val waveformPeaks: List<Float>,
     val bpmConfidence: Float = 0.7f,
+    val leadMelodyOnsets: List<DetectedOnset> = emptyList(),
+    val accompanimentOnsets: List<DetectedOnset> = emptyList(),
+    val activitySegments: List<MelodyActivitySegment> = emptyList(),
 )
 
 /**
- * BeatAnalyzer v6 — Universal Melody Detection System dengan Normalisasi Adaptif Lokal & Debug Data:
+ * BeatAnalyzer v9 — Lead Melody Priority System (2-Jalur Terpisah + Klasifikasi Instrumen + Segmentasi Frasa):
  *
- * Perbaikan akar masalah v6:
- * 1. Normalisasi energi & ambang onset LOKAL (rolling window ±2.5 detik) sehingga intro piano/gitar lembut,
- *    verse pelan, interlude, dan solo senyap TIDAK lagi terhapus oleh puncak reff/chorus yang lebih keras!
- * 2. Tidak menolak melodi di atas bass/kick berat di chorus: membedakan kick vs nada melodi memakai
- *    stabilitas harmonik & puncak CQT ter-whitening, bukan rasio energi sub-bass kaku.
- * 3. Mendukung bass melodis solo (D2..G3) ketika tidak ada instrumen lead di atasnya.
- * 4. Menghitung `localProminence` & `confidence` (0..1) untuk setiap onset dan menyimpannya bersama
- *    `AudioDebugData` (waveform, spektrogram 24-pita, kontur pitch, kurva keyakinan, & status aktif).
- * 5. Nol penggeseran grid BPM palsu: semua timestamp berasal langsung dari posisi serangan audio asli.
+ * 1. PRIORITAS 1 — MELODI UTAMA (`leadMelodyOnsets`):
+ *    Mengekstrak satu jalur melodi utama paling menonjol (gitar lead/solo, piano/keyboard, terompet,
+ *    saksofon, biola, flute, synth, atau bass melodis solo) memakai harmonik, kontinuitas kontur pitch,
+ *    prominensi lokal, dan ciri timbre skala-invarian (BUKAN volume terbesar saja).
+ * 2. PRIORITAS 2 — DETEKSI AKHIR MELODI (`activitySegments`):
+ *    Membedakan jeda pendek antarnada dalam satu frasa (`MELODY_ACTIVE`) dari jeda panjang saat melodi
+ *    benar-benar berhenti (`MELODY_INACTIVE`) memakai onset, sustain, kontur pitch, dan confidence.
+ * 3. PRIORITAS 3 — INSTRUMEN PENGIRING (`accompanimentOnsets`):
+ *    Dipisahkan penuh ke jalur kedua dengan urutan: Melodi Sekunder -> Drum/Perkusi -> Ritme lainnya.
+ *    Hanya aktif pada segmen `MELODY_INACTIVE` tanpa bertabrakan dengan melodi utama.
  */
 class BeatAnalyzer {
 
@@ -75,11 +82,21 @@ class BeatAnalyzer {
         private const val CODEC_TIMEOUT_US = 8_000L
         private const val MIN_BPM = 62f
         private const val MAX_BPM = 192f
-        private const val MELODY_ACTIVE_SUPPRESS_MS = 750L
+        private const val MELODY_GUARD_BEFORE_MS = 280L
+        private const val MELODY_GUARD_AFTER_MS = 380L
         private const val MIN_MELODY_GAP_MS = 70L
         private const val MIN_LEGATO_GAP_MS = 125L
         private const val MIN_DRUM_GAP_MS = 110L
+        private const val MIN_SECONDARY_GAP_MS = 160L
+        private const val PHRASE_GAP_END_MS = 1050L
     }
+
+    private data class DualStreamResult(
+        val leadMelodyOnsets: List<DetectedOnset>,
+        val accompanimentOnsets: List<DetectedOnset>,
+        val activitySegments: List<MelodyActivitySegment>,
+        val mergedOnsets: List<DetectedOnset>,
+    )
 
     /** Data debug terakhir dari panggilan analyzeTrack / analyzeMonoSamples */
     var lastDebugData: AudioDebugData? = null
@@ -279,17 +296,32 @@ class BeatAnalyzer {
         val contourHz = MelodyDetector.trackMelodyContour(rawFrames)
 
         if (isCancelled()) throw CancellationException("Analisis dibatalkan")
-        onProgress(0.82f, "Tahap 4/6: Deteksi adaptif intro, reff, interlude & solo...")
-        val onsets = pickUniversalMelodyEvents(rawFrames, hpss, contourHz, hopMs, isCancelled)
+        onProgress(0.82f, "Tahap 4/6: Memisahkan jalur melodi utama vs pengiring...")
+        val totalDurationHint = max(durationMs, rawFrames.last().timeMs + 400L)
+        val dualStream = pickDualStreamMelodyEvents(
+            frames = rawFrames,
+            hpss = hpss,
+            contourHz = contourHz,
+            hopMs = hopMs,
+            durationMs = totalDurationHint,
+            isCancelled = isCancelled,
+        )
 
         if (isCancelled()) throw CancellationException("Analisis dibatalkan")
         onProgress(0.92f, "Tahap 5/6: Menyelaraskan tempo visual & data debug...")
         val (estimatedBpm, confidence) = estimateBpmAccurate(rawFrames, hopMs, isCancelled)
-        val totalDuration = max(durationMs, rawFrames.last().timeMs + 400L)
-        val beatGrid = buildBeatGrid(rawFrames, onsets, estimatedBpm, confidence, totalDuration)
+        val totalDuration = max(totalDurationHint, rawFrames.last().timeMs + 400L)
+        val beatGrid = buildBeatGrid(rawFrames, dualStream.mergedOnsets, estimatedBpm, confidence, totalDuration)
         val waveformPeaks = downsampleWaveform(waveformRaw, MAX_WAVEFORM_BUCKETS)
 
-        val debugData = buildDebugData(rawFrames, hpss, contourHz, onsets, waveformPeaks, totalDuration)
+        val debugData = buildDebugData(
+            frames = rawFrames,
+            hpss = hpss,
+            contourHz = contourHz,
+            dualStream = dualStream,
+            waveformPeaks = waveformPeaks,
+            durationMs = totalDuration,
+        )
 
         if (isCancelled()) throw CancellationException("Analisis dibatalkan")
         onProgress(0.97f, "Tahap 6/6: Validasi & penyusunan chart 5 jalur...")
@@ -297,10 +329,13 @@ class BeatAnalyzer {
         return AnalysisResult(
             bpm = estimatedBpm,
             durationMs = totalDuration,
-            onsets = onsets,
+            onsets = dualStream.mergedOnsets,
             beatGridMs = beatGrid,
             waveformPeaks = waveformPeaks,
             bpmConfidence = confidence,
+            leadMelodyOnsets = dualStream.leadMelodyOnsets,
+            accompanimentOnsets = dualStream.accompanimentOnsets,
+            activitySegments = dualStream.activitySegments,
         ) to debugData
     }
 
@@ -308,7 +343,7 @@ class BeatAnalyzer {
         frames: List<MelodyDetector.SpectralFrame>,
         hpss: Array<MelodyDetector.HpssFrameScores>,
         contourHz: FloatArray,
-        onsets: List<DetectedOnset>,
+        dualStream: DualStreamResult,
         waveformPeaks: List<Float>,
         durationMs: Long,
     ): AudioDebugData {
@@ -320,7 +355,8 @@ class BeatAnalyzer {
         val contourPitch = FloatArray(cols)
         val contourConf = FloatArray(cols)
         val melodyActive = BooleanArray(cols)
-        val melodicOnsets = onsets.filter { it.source.isMelodic }
+        val contourInsts = Array(cols) { LeadInstrument.NONE }
+        val segments = dualStream.activitySegments
 
         var maxSpecVal = 0.01f
         for (c in 0 until cols) {
@@ -328,7 +364,7 @@ class BeatAnalyzer {
             val e = (((c + 1).toLong() * n / cols).toInt()).coerceAtLeast(s + 1).coerceAtMost(n)
             var bestPitch = 0f
             var bestConf = 0f
-            var midTime = frames[(s + e - 1) / 2].timeMs
+            val midTime = frames[(s + e - 1) / 2].timeMs
 
             for (b in 0 until bands) {
                 var peak = 0f
@@ -351,10 +387,11 @@ class BeatAnalyzer {
             contourTimes[c] = midTime
             contourPitch[c] = bestPitch
             contourConf[c] = max(bestConf, hpss[(s + e - 1) / 2].tonalStability * 0.7f).coerceIn(0f, 1f)
-            melodyActive[c] = melodicOnsets.isNotEmpty() && isMelodyActiveAt(midTime, melodicOnsets, 550L)
+            val seg = findSegmentAt(segments, midTime)
+            melodyActive[c] = seg?.state == MelodyActivityState.MELODY_ACTIVE
+            contourInsts[c] = seg?.instrument ?: LeadInstrument.NONE
         }
 
-        // Normalisasi kontras spektrogram agar intro lembut tetap terlihat jelas di heatmap
         val invMax = 1f / maxSpecVal
         for (i in specValues.indices) {
             val norm = (specValues[i] * invMax).coerceIn(0f, 1f)
@@ -372,10 +409,33 @@ class BeatAnalyzer {
             contourPitchHz = contourPitch,
             contourConfidence = contourConf,
             melodyActive = melodyActive,
-            onsets = onsets,
+            onsets = dualStream.mergedOnsets,
             waveformPeaks = waveformPeaks,
             validation = null,
+            activitySegments = segments,
+            leadMelodyOnsets = dualStream.leadMelodyOnsets,
+            accompanimentOnsets = dualStream.accompanimentOnsets,
+            contourInstruments = contourInsts,
         )
+    }
+
+    private fun findSegmentAt(
+        segments: List<MelodyActivitySegment>,
+        timeMs: Long,
+        preferState: MelodyActivityState? = null,
+    ): MelodyActivitySegment? {
+        if (preferState != null) {
+            for (s in segments) {
+                if (s.state == preferState && timeMs >= s.startMs && timeMs < s.endMs) return s
+            }
+            for (s in segments) {
+                if (s.state == preferState && timeMs in s.startMs..s.endMs) return s
+            }
+        }
+        for (s in segments) {
+            if (timeMs >= s.startMs && timeMs < s.endMs) return s
+        }
+        return segments.lastOrNull { it.startMs <= timeMs } ?: segments.firstOrNull()
     }
 
     private fun decodeWavDownsampled(
@@ -945,6 +1005,9 @@ class BeatAnalyzer {
         val hSqrt = sqrt(highPwr)
         val bandSum = (bSqrt + mSqrt + hSqrt).coerceAtLeast(1e-4f)
 
+        val harmProf = MelodyDetector.computeHarmonicProfile(magSpec, binHz, primaryPitchHz)
+        val attackSharpness = (max(0f, rms - prevRms) / rms.coerceAtLeast(0.01f)).coerceIn(0f, 1f)
+
         return MelodyDetector.SpectralFrame(
             timeMs = timeMs,
             rms = rms,
@@ -974,6 +1037,12 @@ class BeatAnalyzer {
             harmonicCentroidHz = harmCentroidHz,
             rawPeakEnergy = poly.rawPeakEnergy,
             debugBands = debugBands,
+            attackSharpness = attackSharpness,
+            fundamentalPurity = harmProf.fundamentalPurity,
+            harmonicBrightness = harmProf.harmonicBrightness,
+            oddEvenRatio = harmProf.oddEvenRatio,
+            h1ToH5Presence = harmProf.presentHarmonics,
+            estimatedInstrument = LeadInstrument.NONE,
         )
     }
 
@@ -983,15 +1052,27 @@ class BeatAnalyzer {
      * - Membedakan nada melodi di atas bass/kick berat vs hantaman kick murni menggunakan stabilitas harmonik.
      * - Menangkap serangan tajam (Pass A), perubahan pitch legato (Pass B), dan fallback drum saat jeda melodi (Pass C).
      */
-    private fun pickUniversalMelodyEvents(
+    private fun pickDualStreamMelodyEvents(
         frames: List<MelodyDetector.SpectralFrame>,
         hpss: Array<MelodyDetector.HpssFrameScores>,
         contourHz: FloatArray,
         hopMs: Float,
+        durationMs: Long,
         isCancelled: () -> Boolean,
-    ): List<DetectedOnset> {
+    ): DualStreamResult {
         val n = frames.size
-        if (n < 6) return emptyList()
+        if (n < 6) {
+            val emptySeg = listOf(
+                MelodyActivitySegment(
+                    startMs = 0L,
+                    endMs = durationMs.coerceAtLeast(1L),
+                    state = MelodyActivityState.MELODY_INACTIVE,
+                    instrument = LeadInstrument.NONE,
+                    reason = "Audio terlalu pendek atau hening",
+                )
+            )
+            return DualStreamResult(emptyList(), emptyList(), emptySeg, emptyList())
+        }
 
         val melodyPrefix = FloatArray(n + 1)
         val drumPrefix = FloatArray(n + 1)
@@ -1024,19 +1105,19 @@ class BeatAnalyzer {
 
         val mP98 = mSample[(n * 0.98f).toInt().coerceIn(0, n - 1)].coerceAtLeast(0.06f)
         val dP98 = dSample[(n * 0.98f).toInt().coerceIn(0, n - 1)].coerceAtLeast(0.06f)
-        // Ambang sunyi absolut yang rendah agar intro/interlude lembut (-26 dBFS) tetap terdeteksi!
         val noiseFloor = max(0.0042f, min(rmsSample[(n * 0.12f).toInt().coerceIn(0, n - 1)] * 2.2f, maxRms * 0.025f))
 
         val onsetRadius = max(5, (280f / hopMs).toInt())
-        val sectionRadius = max(18, (2200f / hopMs).toInt()) // ±2.2s konteks bagian lagu (intro/verse/reff/solo)
+        val sectionRadius = max(18, (2200f / hopMs).toInt())
 
-        val melodyEvents = ArrayList<DetectedOnset>(n / 5)
+        val rawLeadEvents = ArrayList<DetectedOnset>(n / 5)
+        val secondaryEvents = ArrayList<DetectedOnset>(n / 10)
         val drumEvents = ArrayList<DetectedOnset>(n / 8)
         var lastMelodyMs = -MIN_MELODY_GAP_MS
         var lastMelodySustainMs = 0L
         var lastMelodyPitchHz = 0f
 
-        // Pass A: Serangan melodi adaptif lokal (bekerja pada intro lembut maupun chorus keras!)
+        // Pass A: PRIORITAS 1 — Serangan melodi utama (gitar lead, piano, terompet, sax, synth, bass solo)
         for (i in 2 until n - 2) {
             if ((i and 255) == 0 && isCancelled()) throw CancellationException("Analisis dibatalkan")
             val f = frames[i]
@@ -1074,8 +1155,6 @@ class BeatAnalyzer {
             val peakPitchConf = max(f.pitchConfidence, max(bodyFrame.pitchConfidence, sustainFrame.pitchConfidence))
             val localEnergyOk = peakMelEnergy >= max(sectionMelMean * 0.34f, 0.04f)
 
-            // Deteksi kenaikan energi melodi sejati (termasuk petikan arpeggio baru per-semitone di atas senar berdengung!)
-            // sambil tetap menolak ekor nada yang meluruh, vibrato, atau hantaman kick di sela-sela not gitar.
             val hasNewSemitonePluck = f.salienceFlux >= 0.24f && peakPitchConf >= 0.32f &&
                 bodyTonality >= 0.44f && peakMelEnergy >= preMelAvg * 0.90f
             val kickDominant = f.drumFlux > f.melodyFlux * 1.15f && peakMelEnergy < preMelAvg * 1.15f && !hasNewSemitonePluck
@@ -1085,13 +1164,10 @@ class BeatAnalyzer {
                     hasNewSemitonePluck
                 )
             val lowMidRising = peakLowMid >= preLowMid * 1.14f
-            // Cegah klik "note-OFF" maupun ekor pelepasan nada (mis. akhir terompet/synth yang memudar cepat)
             val notNoteOffClick = max(sustainFrame.melodyBandEnergy, tailFrame.melodyBandEnergy) >=
                 max(preFrame2.melodyBandEnergy * 0.40f, f.melodyBandEnergy * 0.30f) ||
                 max(sustainFrame.lowMidEnergy, tailFrame.lowMidEnergy) >= f.lowMidEnergy * 0.32f
 
-            // Deteksi harmonik kuat agar melodi gitar/piano/vokal di rekaman full-band (di mana sub-bass/kick
-            // sering 2x–3x lebih besar dari pita mid!) TIDAK terhapus, sekaligus tetap menolak kick murni.
             val subMax = max(f.subBassEnergy, bodyFrame.subBassEnergy)
             val bestMelPitchNow = max(bodyFrame.primaryPitchHz, sustainFrame.primaryPitchHz)
             val strongTonalAnchor = peakPitchConf >= 0.34f && hpss[i].tonalStability >= 0.32f &&
@@ -1100,7 +1176,9 @@ class BeatAnalyzer {
                 peakMelEnergy >= subMax * 0.22f
             val isMelodicBass = bestMelPitchNow in 72f..195f &&
                 peakPitchConf >= 0.52f && bodyTonality >= 0.62f && hpss[i].tonalStability >= 0.45f &&
-                lowMidRising && !kickDominant
+                lowMidRising && !kickDominant &&
+                hpss[i].percussiveRatio < 0.42f &&
+                bodyFrame.melodyBandEnergy < bodyFrame.lowMidEnergy * 1.85f
             val notPureKick = (peakMelEnergy >= subMax * 0.64f && melRising) || strongTonalAnchor || isMelodicBass
             val notPureNoise = (hScore >= 0.30f || bodyTonality >= 0.44f || peakPitchConf >= 0.34f) &&
                 (max(bodyFrame.melodyBandEnergy, sustainFrame.melodyBandEnergy) >= bodyFrame.highAirEnergy * 0.44f || peakPitchConf >= 0.42f)
@@ -1109,19 +1187,25 @@ class BeatAnalyzer {
                 strongTonalAnchor ||
                 isMelodicBass
 
-            // Cegah nada tahan ber-vibrato / ekor pelepasan (terompet/biola/vokal/synth) memicu not palsu berulang
-            // pada pitch yang sama selama not sebelumnya masih berlangsung!
             val candPitchNow = contourHz[min(n - 1, i + 1)].takeIf { it > 0f } ?: bodyFrame.primaryPitchHz
-            val insidePrevHoldWindow = (f.timeMs - lastMelodyMs) <= max(900L, lastMelodySustainMs + 180L)
-            val samePitchVibratoRipple = lastMelodyPitchHz > 0f && candPitchNow > 0f &&
-                (f.timeMs - lastMelodyMs) >= 120L && insidePrevHoldWindow &&
-                abs(MelodyDetector.hzToMidi(candPitchNow) - MelodyDetector.hzToMidi(lastMelodyPitchHz)) <= 1.25f &&
-                peakMelEnergy < preMelAvg * 1.30f && f.salienceFlux < 0.34f
+            val gapSincePrevLead = f.timeMs - lastMelodyMs
+            val insidePrevHoldWindow = gapSincePrevLead <= max(900L, lastMelodySustainMs + 180L)
+            val midiDiffFromPrev = if (lastMelodyPitchHz > 0f && candPitchNow > 0f) {
+                abs(MelodyDetector.hzToMidi(candPitchNow) - MelodyDetector.hzToMidi(lastMelodyPitchHz))
+            } else 99f
+            val samePitchVibratoRipple = gapSincePrevLead >= 110L &&
+                ((insidePrevHoldWindow && midiDiffFromPrev <= 1.25f && peakMelEnergy < preMelAvg * 1.30f && f.salienceFlux < 0.34f) ||
+                    (gapSincePrevLead <= 620L && midiDiffFromPrev <= 0.65f && peakMelEnergy < preMelAvg * 1.18f && f.salienceFlux < 0.25f))
+            // Suppress spurious re-triggers on the exact same pitch caused by kick/snare bleed over a sustaining note
+            val samePitchDrumBleed = gapSincePrevLead in 110L..390L &&
+                midiDiffFromPrev <= 0.75f &&
+                f.drumFlux > f.melodyFlux * 0.65f &&
+                peakMelEnergy < preMelAvg * 1.45f &&
+                f.salienceFlux < 0.40f
 
-            if (mAct >= mThresh && localEnergyOk && notNoteOffClick && notPureKick && notPureNoise && isMelodicAttack && !samePitchVibratoRipple) {
+            if (mAct >= mThresh && localEnergyOk && notNoteOffClick && notPureKick && notPureNoise && isMelodicAttack && !samePitchVibratoRipple && !samePitchDrumBleed) {
                 val globalStrength = (mAct / mP98).coerceIn(0f, 1f)
                 val localProm = (mAct / max(mMean * 2.2f, mP98 * 0.05f)).coerceIn(0f, 1f)
-                // Gabung prominensi lokal + kekuatan global agar note intro lembut tetap bernilai layak!
                 val blendedStrength = max(globalStrength, localProm * 0.85f).coerceIn(0f, 1f)
                 val conf = (
                     hScore * 0.30f +
@@ -1129,25 +1213,6 @@ class BeatAnalyzer {
                         hpss[i].tonalStability * 0.20f +
                         localProm * 0.18f
                     ).coerceIn(0f, 1f)
-
-                val gapFromPrev = f.timeMs - lastMelodyMs
-                if (gapFromPrev < MIN_MELODY_GAP_MS) {
-                    val prev = melodyEvents.lastOrNull()
-                    if (prev != null && blendedStrength > prev.strength * 1.25f) {
-                        melodyEvents.removeAt(melodyEvents.lastIndex)
-                    } else {
-                        continue
-                    }
-                } else if (gapFromPrev < 120L) {
-                    val prev = melodyEvents.lastOrNull()
-                    if (prev != null && prev.strength < blendedStrength * 0.55f) {
-                        melodyEvents.removeAt(melodyEvents.lastIndex)
-                    }
-                }
-
-                val sustainMs = MelodyDetector.estimateMelodySustainMs(
-                    frames, hpss, contourHz, i, hopMs, max(sectionMelMean, maxMelodyEnergy * 0.10f)
-                )
 
                 var bestPitchHz = contourHz[i].takeIf { it > 0f } ?: f.primaryPitchHz
                 var bestPitchConf = f.pitchConfidence
@@ -1164,11 +1229,73 @@ class BeatAnalyzer {
                     }
                 }
 
+                val sustainMs = MelodyDetector.estimateMelodySustainMs(
+                    frames, hpss, contourHz, i, hopMs, max(sectionMelMean, maxMelodyEnergy * 0.10f)
+                )
+
+                val inst = MelodyDetector.classifyInstrument(
+                    frames = frames,
+                    contourHz = contourHz,
+                    onsetIdx = i,
+                    pitchHz = bestPitchHz,
+                    sustainMs = sustainMs,
+                    isLegato = false,
+                    hopMs = hopMs,
+                    allowLowSoloBass = isMelodicBass && !strongTonalAnchor,
+                )
+
+                // Pisahkan suara melodi sekunder/ritme yang terlalu rendah & lemah jika melodi jelas tidak dominan
+                val isStrongLead = conf >= 0.26f || (bestPitchConf >= 0.34f && bestPitchHz >= 165f) || isMelodicBass
+                if (!isStrongLead) {
+                    secondaryEvents.add(
+                        DetectedOnset(
+                            timeMs = f.timeMs,
+                            strength = blendedStrength * 0.85f,
+                            bassRatio = f.bassRatio,
+                            midRatio = f.midRatio,
+                            highRatio = f.highRatio,
+                            centroidNorm = if (bestPitchHz > 0f) MelodyDetector.pitchHzToNorm(bestPitchHz) else f.centroidNorm,
+                            sustainMs = sustainMs,
+                            source = NoteSource.SECONDARY,
+                            melodyScore = hScore,
+                            drumScore = hpss[i].percussiveRatio,
+                            pitchHz = bestPitchHz,
+                            pitchConfidence = bestPitchConf,
+                            harmonicRatio = hScore,
+                            spectralFlatness = f.spectralFlatness,
+                            isChordLike = f.isChordLike,
+                            polyPitchCount = max(f.polyCount, bodyFrame.polyCount).coerceAtLeast(1),
+                            salience = bestSalience,
+                            isLegatoTransition = false,
+                            localProminence = localProm,
+                            confidence = conf,
+                            instrument = if (f.isChordLike) LeadInstrument.RHYTHM_ACC else LeadInstrument.SECONDARY_MELODY,
+                            isFiller = true,
+                        )
+                    )
+                    continue
+                }
+
+                val gapFromPrev = f.timeMs - lastMelodyMs
+                if (gapFromPrev < MIN_MELODY_GAP_MS) {
+                    val prev = rawLeadEvents.lastOrNull()
+                    if (prev != null && blendedStrength > prev.strength * 1.25f) {
+                        rawLeadEvents.removeAt(rawLeadEvents.lastIndex)
+                    } else {
+                        continue
+                    }
+                } else if (gapFromPrev < 120L) {
+                    val prev = rawLeadEvents.lastOrNull()
+                    if (prev != null && prev.strength < blendedStrength * 0.55f) {
+                        rawLeadEvents.removeAt(rawLeadEvents.lastIndex)
+                    }
+                }
+
                 val chordConfirmed = (f.isChordLike || bodyFrame.isChordLike) &&
                     max(f.polyCount, bodyFrame.polyCount) >= 2 &&
                     bestSalience < 0.78f
 
-                melodyEvents.add(
+                rawLeadEvents.add(
                     DetectedOnset(
                         timeMs = f.timeMs,
                         strength = blendedStrength,
@@ -1194,6 +1321,8 @@ class BeatAnalyzer {
                         isLegatoTransition = false,
                         localProminence = localProm,
                         confidence = conf,
+                        instrument = inst,
+                        isFiller = false,
                     )
                 )
                 lastMelodyMs = f.timeMs
@@ -1202,7 +1331,7 @@ class BeatAnalyzer {
             }
         }
 
-        // Pass B: Transisi melodi LEGATO adaptif lokal (biola, flute, saksofon, vokal/synth/solo halus)
+        // Pass B: Transisi melodi LEGATO adaptif lokal (biola, flute, saksofon, synth/solo halus)
         var lastLegatoMs = -MIN_LEGATO_GAP_MS
         var lastStablePitchHz = lastMelodyPitchHz
         var i = 3
@@ -1230,21 +1359,30 @@ class BeatAnalyzer {
                     val nextMidi = MelodyDetector.hzToMidi(nextHz)
                     val next2Midi = MelodyDetector.hzToMidi(next2Hz)
 
-                    // Hindari vibrato (<1.75 semitone), tetapi tangkap perpindahan nada legato nyata
                     val jumpFromPrev = abs(curMidi - prevMidi)
                     val stableAhead = abs(nextMidi - curMidi) <= 0.90f && abs(next2Midi - curMidi) <= 1.05f
                     val farFromLastStable = lastStablePitchHz <= 0f ||
                         abs(curMidi - MelodyDetector.hzToMidi(lastStablePitchHz)) >= 1.75f
 
                     if (jumpFromPrev >= 1.75f && stableAhead && farFromLastStable) {
-                        if (!isCloseToExistingMelody(f.timeMs, melodyEvents, 115L)) {
+                        if (!isCloseToExistingMelody(f.timeMs, rawLeadEvents, 115L)) {
                             val sustainMs = MelodyDetector.estimateMelodySustainMs(
                                 frames, hpss, contourHz, i, hopMs, max(sectionMelMean, maxMelodyEnergy * 0.10f)
                             )
                             val conf = (f.pitchConfidence * 0.50f + hpss[i].tonalStability * 0.32f +
                                 (1f - f.spectralFlatness) * 0.18f).coerceIn(0.32f, 0.95f)
                             val strength = (0.45f + f.pitchConfidence * 0.42f).coerceIn(0.38f, 0.92f)
-                            melodyEvents.add(
+                            val inst = MelodyDetector.classifyInstrument(
+                                frames = frames,
+                                contourHz = contourHz,
+                                onsetIdx = i,
+                                pitchHz = cHz,
+                                sustainMs = sustainMs,
+                                isLegato = true,
+                                hopMs = hopMs,
+                                allowLowSoloBass = cHz < 165f,
+                            )
+                            rawLeadEvents.add(
                                 DetectedOnset(
                                     timeMs = f.timeMs,
                                     strength = strength,
@@ -1266,6 +1404,8 @@ class BeatAnalyzer {
                                     isLegatoTransition = true,
                                     localProminence = 0.72f,
                                     confidence = conf,
+                                    instrument = inst,
+                                    isFiller = false,
                                 )
                             )
                             lastLegatoMs = f.timeMs
@@ -1279,9 +1419,58 @@ class BeatAnalyzer {
             i++
         }
 
-        melodyEvents.sortBy { it.timeMs }
+        rawLeadEvents.sortBy { it.timeMs }
+        // Prune isolated single-kick low-frequency (<130Hz) spikes that have no sustain or melodic neighbors
+        val filteredLeadEvents = rawLeadEvents.filterIndexed { idx, ev ->
+            val isIsolatedLowSpike = ev.pitchHz in 1f..130f && ev.sustainMs == 0L &&
+                ev.instrument == LeadInstrument.MELODIC_BASS &&
+                rawLeadEvents.none { other -> other !== ev && abs(other.timeMs - ev.timeMs) <= 1600L }
+            !isIsolatedLowSpike
+        }
+        val smoothedLeadEvents = MelodyDetector.smoothPhraseInstruments(filteredLeadEvents)
 
-        // Pass C: Fallback drum (kick/snare/hi-hat) HANYA pada segmen tanpa melodi aktif
+        // Pass C: PRIORITAS 3 — Jalur Pengiring (Terpisah!)
+        // 1) Melodi sekunder / ritme kord (diproses terpisah dari melodi utama)
+        var lastSecMs = -MIN_SECONDARY_GAP_MS
+        for (idx in 2 until n - 2) {
+            val f = frames[idx]
+            if (f.timeMs < 110L || f.rms < noiseFloor * 1.25f) continue
+            if ((f.timeMs - lastSecMs) < MIN_SECONDARY_GAP_MS) continue
+            val isTonalFiller = f.isChordLike && f.pitchConfidence >= 0.25f &&
+                f.spectralFlatness < 0.54f && f.salienceFlux >= 0.18f &&
+                !isCloseToExistingMelody(f.timeMs, smoothedLeadEvents, 180L)
+            if (isTonalFiller) {
+                secondaryEvents.add(
+                    DetectedOnset(
+                        timeMs = f.timeMs,
+                        strength = (f.salienceFlux * 0.7f).coerceIn(0.25f, 0.85f),
+                        bassRatio = f.bassRatio,
+                        midRatio = f.midRatio,
+                        highRatio = f.highRatio,
+                        centroidNorm = if (f.primaryPitchHz > 0f) MelodyDetector.pitchHzToNorm(f.primaryPitchHz) else f.centroidNorm,
+                        sustainMs = 0L,
+                        source = NoteSource.SECONDARY,
+                        melodyScore = hpss[idx].harmonicRatio,
+                        drumScore = hpss[idx].percussiveRatio,
+                        pitchHz = f.primaryPitchHz,
+                        pitchConfidence = f.pitchConfidence,
+                        harmonicRatio = hpss[idx].harmonicRatio,
+                        spectralFlatness = f.spectralFlatness,
+                        isChordLike = true,
+                        polyPitchCount = f.polyCount.coerceAtLeast(1),
+                        salience = f.topVoiceDominance,
+                        isLegatoTransition = false,
+                        localProminence = 0.5f,
+                        confidence = (f.pitchConfidence * 0.65f + hpss[idx].harmonicRatio * 0.35f).coerceIn(0.25f, 0.80f),
+                        instrument = LeadInstrument.RHYTHM_ACC,
+                        isFiller = true,
+                    )
+                )
+                lastSecMs = f.timeMs
+            }
+        }
+
+        // 2) Drum / Perkusi (kick, snare, hi-hat)
         var lastDrumMs = -MIN_DRUM_GAP_MS
         for (idx in 2 until n - 2) {
             if ((idx and 255) == 0 && isCancelled()) throw CancellationException("Analisis dibatalkan")
@@ -1322,33 +1511,80 @@ class BeatAnalyzer {
                         isLegatoTransition = false,
                         localProminence = localProm,
                         confidence = (hpss[idx].percussiveRatio * 0.42f + localProm * 0.36f).coerceIn(0f, 0.78f),
+                        instrument = LeadInstrument.DRUMS,
+                        isFiller = true,
                     )
                 )
                 lastDrumMs = f.timeMs
             }
         }
 
-        val merged = ArrayList<DetectedOnset>(melodyEvents.size + drumEvents.size / 2)
-        merged.addAll(melodyEvents)
+        val rawAccompaniment = (secondaryEvents + drumEvents).sortedBy { it.timeMs }
 
-        if (melodyEvents.isEmpty()) {
-            merged.addAll(drumEvents)
-        } else {
-            val minDrumConf = if (melodyEvents.size <= 4) 0.36f else 0.48f
-            val minDrumStr = if (melodyEvents.size <= 4) 0.32f else 0.46f
-            for (drum in drumEvents) {
-                // Hanya tambahkan drum kuat saat melodi benar-benar tidak aktif (menghormati sustain panjang)
-                if (drum.confidence >= minDrumConf &&
-                    drum.strength >= minDrumStr &&
-                    !isMelodyActiveAt(drum.timeMs, melodyEvents, MELODY_ACTIVE_SUPPRESS_MS)
-                ) {
-                    merged.add(drum)
-                }
+        // PRIORITAS 2 — Deteksi aktivitas melodi utama (MELODY_ACTIVE vs MELODY_INACTIVE) & alasan pergantian
+        val activitySegments = MelodyDetector.buildMelodyActivitySegments(
+            leadEvents = smoothedLeadEvents,
+            accompanimentEvents = rawAccompaniment,
+            frames = frames,
+            contourHz = contourHz,
+            durationMs = durationMs,
+            phraseGapThresholdMs = PHRASE_GAP_END_MS,
+        )
+
+        // Tempelkan alasan aktif/pergantian pada setiap event melodi utama
+        val leadMelodyOnsets = smoothedLeadEvents.map { ev ->
+            val seg = findSegmentAt(activitySegments, ev.timeMs, preferState = MelodyActivityState.MELODY_ACTIVE)
+            ev.copy(
+                isFiller = false,
+                switchReason = seg?.reason ?: "Prioritas melodi utama: ${ev.instrument.displayName}",
+            )
+        }
+
+        // Susun mergedOnsets yang PATUH pada aturan prioritas:
+        // - SEMUA leadMelodyOnsets masuk lebih dulu.
+        // - Accompaniment hanya boleh mengisi segmen MELODY_INACTIVE sesuai urutan:
+        //   1) SECONDARY_MELODY  2) DRUMS  3) RHYTHM_ACC
+        // - Tidak boleh bertabrakan dengan guard buffer melodi utama!
+        val merged = ArrayList<DetectedOnset>(leadMelodyOnsets.size + rawAccompaniment.size / 2)
+        merged.addAll(leadMelodyOnsets)
+
+        val inactiveSegments = activitySegments.filter { it.state == MelodyActivityState.MELODY_INACTIVE }
+        for (seg in inactiveSegments) {
+            val segStart = seg.startMs
+            val segEnd = seg.endMs
+            val hasNextLead = leadMelodyOnsets.any { it.timeMs >= segEnd }
+            val hasPrevLead = leadMelodyOnsets.any { it.timeMs <= segStart }
+            val allowedStart = if (hasPrevLead) segStart + MELODY_GUARD_AFTER_MS else segStart
+            val allowedEnd = if (hasNextLead) segEnd - MELODY_GUARD_BEFORE_MS else segEnd
+            if (allowedEnd <= allowedStart) continue
+
+            val candidates = rawAccompaniment.filter { it.timeMs in allowedStart..allowedEnd }
+            if (candidates.isEmpty()) continue
+
+            val secMel = candidates.filter { it.instrument == LeadInstrument.SECONDARY_MELODY && it.confidence >= 0.30f }
+            val drums = candidates.filter {
+                it.instrument == LeadInstrument.DRUMS &&
+                    if (leadMelodyOnsets.isEmpty()) it.confidence >= 0.28f else (it.confidence >= 0.42f && it.strength >= 0.38f)
+            }
+            val rhythm = candidates.filter { it.instrument == LeadInstrument.RHYTHM_ACC && it.confidence >= 0.34f }
+
+            val chosenFiller = when {
+                secMel.isNotEmpty() -> secMel
+                drums.isNotEmpty() -> drums
+                else -> rhythm
+            }
+            for (filler in chosenFiller) {
+                merged.add(filler.copy(isFiller = true, switchReason = seg.reason))
             }
         }
 
         merged.sortBy { it.timeMs }
-        return merged
+        return DualStreamResult(
+            leadMelodyOnsets = leadMelodyOnsets,
+            accompanimentOnsets = rawAccompaniment,
+            activitySegments = activitySegments,
+            mergedOnsets = merged,
+        )
     }
 
     private fun isCloseToExistingMelody(
@@ -1358,28 +1594,6 @@ class BeatAnalyzer {
     ): Boolean {
         for (e in melodyEvents) {
             if (abs(e.timeMs - timeMs) <= toleranceMs) return true
-        }
-        return false
-    }
-
-    private fun isMelodyActiveAt(
-        timeMs: Long,
-        melodyEvents: List<DetectedOnset>,
-        windowMs: Long,
-    ): Boolean {
-        var lo = 0
-        var hi = melodyEvents.lastIndex
-        while (lo <= hi) {
-            val mid = (lo + hi) ushr 1
-            if (melodyEvents[mid].timeMs < timeMs) lo = mid + 1 else hi = mid - 1
-        }
-        val checkStart = (lo - 3).coerceAtLeast(0)
-        val checkEnd = (lo + 1).coerceAtMost(melodyEvents.lastIndex)
-        for (i in checkStart..checkEnd) {
-            val m = melodyEvents[i]
-            val start = m.timeMs - windowMs
-            val end = m.timeMs + max(windowMs, m.sustainMs + 350L)
-            if (timeMs in start..end) return true
         }
         return false
     }

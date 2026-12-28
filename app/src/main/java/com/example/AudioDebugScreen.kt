@@ -302,6 +302,84 @@ fun AudioDebugScreen(
             }
         }
 
+        // Live Lead Melody Priority Telemetry Bar (mengikuti playhead)
+        val activeSeg = remember(debugData?.activitySegments, playheadMs) {
+            val segs = debugData?.activitySegments ?: emptyList()
+            segs.firstOrNull { playheadMs >= it.startMs && playheadMs < it.endMs }
+                ?: segs.lastOrNull { it.startMs <= playheadMs }
+                ?: segs.firstOrNull()
+        }
+        val liveContourPitchHz = remember(debugData, playheadMs) {
+            val times = debugData?.contourTimesMs ?: LongArray(0)
+            val pitches = debugData?.contourPitchHz ?: FloatArray(0)
+            var bestHz = 0f
+            var bestDiff = Long.MAX_VALUE
+            for (i in times.indices) {
+                val d = abs(times[i] - playheadMs)
+                if (d < bestDiff) {
+                    bestDiff = d
+                    bestHz = pitches.getOrElse(i) { 0f }
+                }
+            }
+            if (bestDiff <= 350L) bestHz else 0f
+        }
+        val isMelodyNow = activeSeg?.state == MelodyActivityState.MELODY_ACTIVE
+        val stateBadgeColor = if (isMelodyNow) LaneColors[0] else LaneColors[4]
+        val prioritizedInst = activeSeg?.instrument ?: LeadInstrument.NONE
+        val livePitchText = when {
+            liveContourPitchHz > 20f -> "${MelodyDetector.hzToNoteName(liveContourPitchHz)} (${liveContourPitchHz.toInt()} Hz)"
+            (activeSeg?.avgPitchHz ?: 0f) > 20f -> "${MelodyDetector.hzToNoteName(activeSeg!!.avgPitchHz)} (${activeSeg.avgPitchHz.toInt()} Hz)"
+            else -> "—"
+        }
+        val switchReasonText = activeSeg?.reason?.takeIf { it.isNotBlank() }
+            ?: if (isMelodyNow) "Prioritas melodi utama aktif" else "Tidak ada melodi utama aktif"
+
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = StageSurface,
+            border = BorderStroke(1.dp, stateBadgeColor.copy(alpha = 0.55f)),
+            modifier = Modifier.fillMaxWidth().testTag("debug_priority_banner"),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = stateBadgeColor.copy(alpha = 0.22f),
+                    border = BorderStroke(1.dp, stateBadgeColor),
+                ) {
+                    Text(
+                        text = if (isMelodyNow) "MELODY ACTIVE" else "MELODY INACTIVE",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 9.sp),
+                        color = stateBadgeColor,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+                Text(
+                    text = "Prioritas: ${prioritizedInst.displayName}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp),
+                    color = TextPrimary,
+                    maxLines = 1,
+                )
+                Text(
+                    text = "Pitch: $livePitchText",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp),
+                    color = NeonGold,
+                    maxLines = 1,
+                )
+                Text(
+                    text = switchReasonText,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                    color = TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+
         // Main Synchronized Timeline Canvas
         Surface(
             shape = RoundedCornerShape(14.dp),
@@ -324,7 +402,7 @@ fun AudioDebugScreen(
             } else if (debugData == null || debugData.spectrogramCols == 0) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        text = "Data spektrogram belum tersedia. Tekan tombol Scan untuk membuat ulang analisis v7.",
+                        text = "Data spektrogram belum tersedia. Tekan tombol Scan untuk membuat ulang analisis prioritas melodi.",
                         color = TextSecondary,
                         style = MaterialTheme.typography.bodyMedium,
                     )
@@ -680,13 +758,12 @@ private fun NoteSyncTable(
                 .padding(horizontal = 8.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("# / Bag.", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp), color = NeonCyan, modifier = Modifier.weight(1.2f))
-            Text("Melodi (ms)", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp), color = NeonCyan, modifier = Modifier.weight(1.15f))
-            Text("Pitch", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp), color = NeonGold, modifier = Modifier.weight(1.25f))
-            Text("Durasi", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp), color = NeonCyan, modifier = Modifier.weight(0.95f))
-            Text("Note (ms)", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp), color = NeonCyan, modifier = Modifier.weight(1.1f))
-            Text("Selisih Δ", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp), color = NeonMagenta, modifier = Modifier.weight(0.95f))
-            Text("Jalur / Sumber", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp), color = TextSecondary, modifier = Modifier.weight(1.3f))
+            Text("# / Waktu", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp), color = NeonCyan, modifier = Modifier.weight(1.05f))
+            Text("Status", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp), color = NeonCyan, modifier = Modifier.weight(0.95f))
+            Text("Instrumen", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp), color = NeonCyan, modifier = Modifier.weight(0.95f))
+            Text("Pitch", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp), color = NeonGold, modifier = Modifier.weight(1.05f))
+            Text("Dur / Lane", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp), color = NeonCyan, modifier = Modifier.weight(0.95f))
+            Text("Alasan Sumber", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp), color = TextSecondary, modifier = Modifier.weight(1.9f))
         }
         Spacer(Modifier.height(4.dp))
         if (rows.isEmpty()) {
@@ -697,21 +774,18 @@ private fun NoteSyncTable(
             LazyColumn(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 itemsIndexed(rows) { idx, row ->
                     val isNearPlayhead = abs(row.note.timeMs - playheadMs) <= 220L
-                    val deltaColor = when {
-                        row.deltaMs == null -> TextMuted
-                        abs(row.deltaMs) <= 12L -> LaneColors[0]
-                        abs(row.deltaMs) <= 35L -> NeonGold
-                        else -> LaneColors[1]
-                    }
+                    val isActive = row.note.activityState == MelodyActivityState.MELODY_ACTIVE && !row.note.isFiller
+                    val stateColor = if (isActive) LaneColors[0] else LaneColors[4]
                     val pitchHz = if (row.note.pitchHz > 0f) row.note.pitchHz else (row.onset?.pitchHz ?: 0f)
                     val pitchText = if (pitchHz > 20f) {
                         "${MelodyDetector.hzToNoteName(pitchHz)} (${pitchHz.toInt()}Hz)"
                     } else "—"
                     val durMs = if (row.note.durationMs > 0L) row.note.durationMs else (row.onset?.sustainMs ?: 0L)
-                    val deltaStr = when (val d = row.deltaMs) {
-                        null -> "N/A"
-                        0L -> "0 ms"
-                        else -> "${if (d > 0) "+" else ""}${d} ms"
+                    val instLabel = if (row.note.instrument != LeadInstrument.NONE) {
+                        row.note.instrument.shortLabel
+                    } else if (row.note.source == NoteSource.DRUM) "DRUM" else "MELODI"
+                    val reason = row.note.switchReason.ifBlank {
+                        if (isActive) "Prioritas melodi utama" else "Pengisi saat jeda melodi"
                     }
                     Row(
                         modifier = Modifier
@@ -723,63 +797,59 @@ private fun NoteSyncTable(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "${idx + 1} • ${row.section}",
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            text = "${idx + 1}. ${row.note.timeMs}ms",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
                             color = TextPrimary,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1.2f),
+                            modifier = Modifier.weight(1.05f),
                         )
                         Text(
-                            text = row.onset?.timeMs?.let { "${it} ms" } ?: "—",
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                            color = TextSecondary,
-                            modifier = Modifier.weight(1.15f),
+                            text = if (isActive) "ACTIVE" else "INACTIVE",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                            color = stateColor,
+                            maxLines = 1,
+                            modifier = Modifier.weight(0.95f),
+                        )
+                        Text(
+                            text = instLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+                            color = if (isActive) NeonCyan else LaneColors[4],
+                            maxLines = 1,
+                            modifier = Modifier.weight(0.95f),
                         )
                         Text(
                             text = pitchText,
                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
                             color = NeonGold,
                             maxLines = 1,
-                            modifier = Modifier.weight(1.25f),
-                        )
-                        Text(
-                            text = if (durMs > 0L) "${durMs} ms" else "tap",
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                            color = TextSecondary,
-                            modifier = Modifier.weight(0.95f),
-                        )
-                        Text(
-                            text = "${row.note.timeMs} ms",
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
-                            color = TextPrimary,
-                            modifier = Modifier.weight(1.1f),
-                        )
-                        Text(
-                            text = deltaStr,
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
-                            color = deltaColor,
-                            modifier = Modifier.weight(0.95f),
+                            modifier = Modifier.weight(1.05f),
                         )
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.weight(1.3f),
+                            modifier = Modifier.weight(0.95f),
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(9.dp)
+                                    .size(8.dp)
                                     .clip(CircleShape)
                                     .background(LaneColors[row.note.lane % LaneColors.size])
                             )
                             Text(
-                                text = "L${row.note.lane + 1} ${row.note.source.name}",
+                                text = "L${row.note.lane + 1} ${if (durMs > 0L) "${durMs}ms" else "tap"}",
                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
                                 color = TextSecondary,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        Text(
+                            text = reason,
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                            color = TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1.9f),
+                        )
                     }
                 }
             }

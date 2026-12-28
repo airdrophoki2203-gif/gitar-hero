@@ -89,6 +89,24 @@ object MelodyDetector {
         val harmonicCentroidHz: Float,
         val rawPeakEnergy: Float,
         val debugBands: FloatArray,      // 24 pita log terkompresi untuk Mode Debug Audio
+        val attackSharpness: Float = 0f, // ketajaman serangan energi (0..1, bebas volume absolut)
+        val fundamentalPurity: Float = 0.5f, // porsi f0 dibanding harmonik atas (tinggi untuk flute/sine)
+        val harmonicBrightness: Float = 0.3f, // rasio harmonik 2..5 terhadap f0 (tinggi untuk brass/guitar)
+        val oddEvenRatio: Float = 1.0f,  // rasio harmonik ganjil vs genap (membedakan sax/guitar vs piano/brass)
+        val h1ToH5Presence: Int = 0,     // jumlah harmonik yang hadir kuat di atas noise lokal
+        val estimatedInstrument: LeadInstrument = LeadInstrument.NONE,
+    )
+
+    data class HarmonicProfile(
+        val fundamentalPurity: Float,
+        val harmonicBrightness: Float,
+        val oddEvenRatio: Float,
+        val presentHarmonics: Int,
+        val h1Mag: Float,
+        val h2Mag: Float,
+        val h3Mag: Float,
+        val h4Mag: Float,
+        val h5Mag: Float,
     )
 
     data class HpssFrameScores(
@@ -627,6 +645,446 @@ object MelodyDetector {
 
         val lengthMs = (((idx - consecutiveDrop) - startIdx) * hopMs).toLong()
         return if (lengthMs >= 280L) lengthMs.coerceAtMost(2200L) else 0L
+    }
+
+    fun computeHarmonicProfile(
+        magSpectrum: FloatArray,
+        binHz: Float,
+        pitchHz: Float,
+    ): HarmonicProfile {
+        if (pitchHz <= 20f || binHz <= 0f || magSpectrum.size < 8) {
+            return HarmonicProfile(0.5f, 0.3f, 1.0f, 0, 0f, 0f, 0f, 0f, 0f)
+        }
+        val maxBin = magSpectrum.size - 1
+        fun sampleHarm(mult: Int): Float {
+            val center = (pitchHz * mult) / binHz
+            if (center >= maxBin - 1) return 0f
+            val idx = center.toInt().coerceIn(1, maxBin - 1)
+            val logPeak = max(magSpectrum[idx - 1], max(magSpectrum[idx], magSpectrum[idx + 1]))
+            // Invert BeatAnalyzer's ln(1 + mag * 6) compression to recover true linear harmonic amplitudes!
+            return max(0f, (exp(logPeak.coerceIn(0f, 8f)) - 1f) / 6f)
+        }
+        val h1 = sampleHarm(1)
+        val h2 = sampleHarm(2)
+        val h3 = sampleHarm(3)
+        val h4 = sampleHarm(4)
+        val h5 = sampleHarm(5)
+        val sum = (h1 + h2 + h3 + h4 + h5).coerceAtLeast(1e-5f)
+        val purity = (h1 / sum).coerceIn(0f, 1f)
+        val upper = h2 + h3 + h4 + h5
+        val brightness = (upper / (h1 + 1e-4f)).coerceIn(0f, 4f) / 4f
+        val odd = h1 + h3 + h5
+        val even = (h2 + h4).coerceAtLeast(1e-4f)
+        val oddEven = (odd / even).coerceIn(0.2f, 5f)
+        var present = 0
+        val ref = max(h1, h2) * 0.14f
+        if (h1 > ref && h1 > 0.005f) present++
+        if (h2 > ref && h2 > 0.005f) present++
+        if (h3 > ref && h3 > 0.005f) present++
+        if (h4 > ref && h4 > 0.005f) present++
+        if (h5 > ref && h5 > 0.005f) present++
+        return HarmonicProfile(
+            fundamentalPurity = purity,
+            harmonicBrightness = brightness,
+            oddEvenRatio = oddEven,
+            presentHarmonics = present,
+            h1Mag = h1,
+            h2Mag = h2,
+            h3Mag = h3,
+            h4Mag = h4,
+            h5Mag = h5,
+        )
+    }
+
+    /**
+     * Klasifikasi instrumen berbasis ciri timbre skala-invarian (BUKAN volume terbesar!):
+     * Memakai bentuk attack envelope, distribusi harmonik (f0..5f0), rasio ganjil/genap,
+     * vibrato, sustain, serta register pitch.
+     */
+    fun classifyInstrument(
+        frames: List<SpectralFrame>,
+        contourHz: FloatArray,
+        onsetIdx: Int,
+        pitchHz: Float,
+        sustainMs: Long,
+        isLegato: Boolean,
+        hopMs: Float,
+        allowLowSoloBass: Boolean,
+    ): LeadInstrument {
+        if (pitchHz <= 20f) return LeadInstrument.NONE
+        if (allowLowSoloBass && pitchHz < 170f) return LeadInstrument.MELODIC_BASS
+
+        val n = frames.size
+        val start = onsetIdx.coerceIn(0, n - 1)
+        val bodyIdx = min(n - 1, start + 2)
+        val tailIdx = min(n - 1, start + max(4, (140f / hopMs.coerceAtLeast(10f)).toInt()))
+
+        var avgPurity = 0f
+        var avgBrightness = 0f
+        var avgOddEven = 0f
+        var avgFlatness = 0f
+        var avgHarm = 0f
+        var count = 0
+        for (k in start..min(n - 1, start + 4)) {
+            val fk = frames[k]
+            if (fk.pitchConfidence >= 0.16f || k == bodyIdx) {
+                avgPurity += fk.fundamentalPurity
+                avgBrightness += fk.harmonicBrightness
+                avgOddEven += fk.oddEvenRatio
+                avgFlatness += fk.spectralFlatness
+                avgHarm += fk.h1ToH5Presence.toFloat()
+                count++
+            }
+        }
+        if (count == 0) count = 1
+        avgPurity /= count
+        avgBrightness /= count
+        avgOddEven /= count
+        avgFlatness /= count
+        avgHarm /= count
+
+        // Ukur attack time (jarak dari frame onset ke puncak energi lokal)
+        val preE = frames[max(0, start - 1)].melodyBandEnergy
+        var peakE = preE
+        var peakOffset = 0
+        for (k in 0..min(5, n - 1 - start)) {
+            val e = max(frames[start + k].melodyBandEnergy, frames[start + k].lowMidEnergy)
+            if (e > peakE) {
+                peakE = e
+                peakOffset = k
+            }
+        }
+        val attackMs = peakOffset * hopMs
+        val decayRatio = if (peakE > 1e-4f) {
+            (max(frames[tailIdx].melodyBandEnergy, frames[tailIdx].lowMidEnergy) / peakE).coerceIn(0f, 1.5f)
+        } else 0.5f
+
+        // Ukur vibrato (variasi pitch semitone kecil pada frame setelah attack)
+        val midis = ArrayList<Float>(8)
+        for (k in (start + 1)..min(n - 1, start + 8)) {
+            val p = contourHz[k].takeIf { it > 0f } ?: frames[k].primaryPitchHz
+            if (p > 0f && frames[k].pitchConfidence >= 0.25f) {
+                midis.add(hzToMidi(p))
+            }
+        }
+        var vibratoSpread = 0f
+        if (midis.size >= 4) {
+            val meanM = midis.average().toFloat()
+            var vSum = 0f
+            for (m in midis) vSum += (m - meanM) * (m - meanM)
+            vibratoSpread = sqrt(vSum / midis.size)
+        }
+
+        val attackSharp = frames[bodyIdx].attackSharpness.coerceAtLeast(frames[start].attackSharpness)
+
+        // Skor per keluarga instrumen (skala-invarian, berbasis rasio harmonik linear & envelope — BUKAN volume!)
+        val guitarScore =
+            (if (pitchHz in 145f..950f) 0.24f else 0.05f) +
+                (if (attackMs <= 42f) 0.16f else 0.04f) +
+                (if (avgBrightness in 0.20f..0.46f) 0.30f else 0.05f) +
+                (if (avgPurity in 0.36f..0.60f) 0.24f else 0.04f) +
+                (if (decayRatio in 0.16f..0.82f) 0.14f else 0.05f) +
+                (if (!isLegato && avgHarm in 2.6f..4.6f) 0.10f else 0.0f)
+
+        val pianoScore =
+            (if (pitchHz in 130f..2100f) 0.22f else 0.06f) +
+                (if (attackMs <= 34f && attackSharp >= 0.15f) 0.22f else 0.06f) +
+                (if (avgPurity in 0.58f..0.84f) 0.34f else 0.04f) +
+                (if (avgBrightness <= 0.21f) 0.24f else 0.04f) +
+                (if (decayRatio <= 0.78f) 0.12f else 0.04f) +
+                (if (vibratoSpread < 0.08f) 0.10f else 0.0f)
+
+        val trumpetScore =
+            (if (pitchHz in 220f..1180f) 0.20f else 0.04f) +
+                (if (attackMs >= 16f) 0.16f else 0.05f) +
+                (if (avgBrightness >= 0.42f) 0.32f else 0.03f) +
+                (if (avgPurity <= 0.40f) 0.22f else 0.03f) +
+                (if (avgHarm >= 3.6f) 0.18f else 0.04f) +
+                (if (decayRatio >= 0.62f || sustainMs >= 300L) 0.14f else 0.04f)
+
+        val saxScore =
+            (if (pitchHz in 140f..980f) 0.20f else 0.04f) +
+                (if (attackMs >= 20f) 0.14f else 0.04f) +
+                (if (avgOddEven >= 2.2f && avgBrightness in 0.24f..0.48f) 0.28f else 0.04f) +
+                (if (vibratoSpread in 0.08f..0.42f) 0.18f else 0.04f) +
+                (if (decayRatio >= 0.65f) 0.14f else 0.04f)
+
+        val violinScore =
+            (if (pitchHz in 196f..2200f) 0.20f else 0.04f) +
+                (if (isLegato) 0.38f else 0.04f) +
+                (if (vibratoSpread >= 0.09f) 0.24f else 0.04f) +
+                (if (decayRatio >= 0.72f) 0.18f else 0.04f) +
+                (if (avgHarm >= 2.2f) 0.08f else 0.0f)
+
+        val fluteScore =
+            (if (pitchHz in 260f..2500f) 0.22f else 0.04f) +
+                (if (avgPurity >= 0.85f) 0.40f else 0.03f) +
+                (if (avgBrightness <= 0.10f) 0.24f else 0.03f) +
+                (if (decayRatio >= 0.62f || isLegato) 0.14f else 0.04f)
+
+        val synthScore =
+            (if (avgFlatness <= 0.08f) 0.24f else 0.04f) +
+                (if (vibratoSpread < 0.03f && decayRatio >= 0.82f) 0.26f else 0.04f) +
+                (if (avgBrightness in 0.26f..0.55f && avgHarm >= 2.5f) 0.16f else 0.04f)
+
+        val bassScore = if (pitchHz < 195f && avgPurity >= 0.45f) 0.90f else 0.0f
+
+        var best = LeadInstrument.GUITAR_LEAD
+        var bestScore = guitarScore
+        fun consider(inst: LeadInstrument, score: Float) {
+            if (score > bestScore) {
+                bestScore = score
+                best = inst
+            }
+        }
+        consider(LeadInstrument.PIANO_KEYS, pianoScore)
+        consider(LeadInstrument.TRUMPET_BRASS, trumpetScore)
+        consider(LeadInstrument.SAXOPHONE, saxScore)
+        consider(LeadInstrument.VIOLIN_STRINGS, violinScore)
+        consider(LeadInstrument.FLUTE_WOODWIND, fluteScore)
+        consider(LeadInstrument.SYNTH_LEAD, synthScore)
+        consider(LeadInstrument.MELODIC_BASS, bassScore)
+        return best
+    }
+
+    /**
+     * Menghaluskan label instrumen dalam satu frasa melodi menggunakan majority voting ±2 note
+     * agar vibrato/transient sesaat tidak membuat label instrumen meloncat-loncat.
+     */
+    fun smoothPhraseInstruments(events: List<DetectedOnset>): List<DetectedOnset> {
+        if (events.size < 3) return events
+        val smoothed = ArrayList<DetectedOnset>(events.size)
+        for (i in events.indices) {
+            val cur = events[i]
+            if (!cur.source.isMelodic || cur.instrument == LeadInstrument.DRUMS) {
+                smoothed.add(cur)
+                continue
+            }
+            val votes = HashMap<LeadInstrument, Float>()
+            for (j in max(0, i - 2)..min(events.lastIndex, i + 2)) {
+                val other = events[j]
+                if (!other.source.isMelodic) continue
+                // Hanya voting dalam frasa yang sama (celah <= 1150ms)
+                if (abs(other.timeMs - cur.timeMs) <= 1150L) {
+                    val w = (if (j == i) 1.35f else 1.0f) * other.confidence.coerceAtLeast(0.25f)
+                    votes[other.instrument] = (votes[other.instrument] ?: 0f) + w
+                }
+            }
+            val winner = votes.maxByOrNull { it.value }?.key ?: cur.instrument
+            smoothed.add(cur.copy(instrument = winner))
+        }
+        return smoothed
+    }
+
+    /**
+     * Prioritas 2 — Deteksi Akhir Melodi & Segmentasi Aktivitas Frasa (MELODY_ACTIVE / MELODY_INACTIVE).
+     *
+     * Membedakan jeda pendek antarnada di dalam satu frasa (melodi MASIH berlangsung)
+     * dari jeda panjang ketika melodi benar-benar berhenti (baru pengiring boleh mengisi!).
+     * Menggunakan:
+     * - Onset nada melodi utama
+     * - Durasi sustain nada terakhir
+     * - Kontinuitas kontur pitch & energi tonal pada jeda
+     * - Melody activity & confidence
+     */
+    fun buildMelodyActivitySegments(
+        leadEvents: List<DetectedOnset>,
+        accompanimentEvents: List<DetectedOnset>,
+        frames: List<SpectralFrame>,
+        contourHz: FloatArray,
+        durationMs: Long,
+        phraseGapThresholdMs: Long = 1050L,
+    ): List<MelodyActivitySegment> {
+        val totalMs = durationMs.coerceAtLeast(1L)
+        if (leadEvents.isEmpty()) {
+            val fillerInst = chooseFillerInstrument(accompanimentEvents, 0L, totalMs)
+            val reason = if (fillerInst == LeadInstrument.NONE) {
+                "Tidak ada melodi utama & tidak ada pengisi (hening)"
+            } else {
+                "Tidak ada melodi utama terdeteksi → pengisi: ${fillerInst.displayName}"
+            }
+            return listOf(
+                MelodyActivitySegment(
+                    startMs = 0L,
+                    endMs = totalMs,
+                    state = MelodyActivityState.MELODY_INACTIVE,
+                    instrument = fillerInst,
+                    avgPitchHz = 0f,
+                    avgConfidence = 0f,
+                    reason = reason,
+                )
+            )
+        }
+
+        // Bangun rentang frasa melodi utama: gabungkan nada yang jedanya pendek ATAU masih dalam sustain/kontur aktif!
+        data class PhraseBuilder(
+            var startMs: Long,
+            var endMs: Long,
+            var instrument: LeadInstrument,
+            val events: MutableList<DetectedOnset>,
+        )
+
+        val phrases = ArrayList<PhraseBuilder>()
+        var current: PhraseBuilder? = null
+
+        for (ev in leadEvents) {
+            val evEnd = ev.timeMs + max(260L, ev.sustainMs + 140L)
+            val prev = current
+            if (prev == null) {
+                current = PhraseBuilder(ev.timeMs, evEnd, ev.instrument, mutableListOf(ev))
+                continue
+            }
+            val prevNote = prev.events.last()
+            val prevNoteEnd = prevNote.timeMs + max(180L, prevNote.sustainMs)
+            val rawGap = ev.timeMs - prevNoteEnd
+            val sameInstrument = (ev.instrument == prev.instrument)
+            val contourBridged = rawGap in 1L..1400L && hasSustainedMelodyContourBetween(
+                frames, contourHz, prevNoteEnd, ev.timeMs
+            )
+
+            // Jeda pendek di antara dua nada (<= phraseGapThresholdMs) atau masih ada sustain/kontur -> SATU frasa!
+            // Jika instrumen benar-benar berganti setelah jeda >= 500ms, pisahkan agar pergantian instrumen terbaca jelas.
+            val keepSamePhrase = when {
+                !sameInstrument && rawGap >= 500L -> false
+                rawGap <= phraseGapThresholdMs -> true
+                contourBridged -> true
+                else -> false
+            }
+
+            if (keepSamePhrase) {
+                if (evEnd > prev.endMs) prev.endMs = evEnd
+                prev.events.add(ev)
+                if (!sameInstrument) {
+                    // Tentukan instrumen dominan di frasa sejauh ini
+                    prev.instrument = prev.events
+                        .groupingBy { it.instrument }
+                        .eachCount()
+                        .maxByOrNull { it.value }?.key ?: ev.instrument
+                }
+            } else {
+                phrases.add(prev)
+                current = PhraseBuilder(ev.timeMs, evEnd, ev.instrument, mutableListOf(ev))
+            }
+        }
+        current?.let { phrases.add(it) }
+
+        val segments = ArrayList<MelodyActivitySegment>(phrases.size * 2 + 1)
+        var cursorMs = 0L
+
+        for ((pIdx, ph) in phrases.withIndex()) {
+            val phStart = ph.startMs.coerceIn(cursorMs, totalMs)
+            // Cek apakah ada celah panjang sebelum frasa melodi ini dimulai
+            if (phStart - cursorMs >= 250L) {
+                val gapDurSec = (phStart - cursorMs) / 1000f
+                val fillerInst = chooseFillerInstrument(accompanimentEvents, cursorMs, phStart - 1L)
+                val reason = if (pIdx == 0) {
+                    if (fillerInst == LeadInstrument.NONE) {
+                        "Intro sebelum melodi utama (${"%.1f".format(gapDurSec)}s, hening)"
+                    } else {
+                        "Melodi utama belum mulai (${"%.1f".format(gapDurSec)}s) → pengisi: ${fillerInst.displayName}"
+                    }
+                } else {
+                    if (fillerInst == LeadInstrument.NONE) {
+                        "Melodi utama selesai (jeda ${"%.1f".format(gapDurSec)}s, hening) → tidak diisi paksa"
+                    } else {
+                        "Melodi utama berhenti (jeda ${"%.1f".format(gapDurSec)}s, aktivitas & sustain habis) → pengisi: ${fillerInst.displayName}"
+                    }
+                }
+                segments.add(
+                    MelodyActivitySegment(
+                        startMs = cursorMs,
+                        endMs = phStart,
+                        state = MelodyActivityState.MELODY_INACTIVE,
+                        instrument = fillerInst,
+                        avgPitchHz = 0f,
+                        avgConfidence = 0f,
+                        reason = reason,
+                    )
+                )
+            }
+
+            val phEnd = ph.endMs.coerceIn(phStart + 1L, totalMs)
+            val pitched = ph.events.filter { it.pitchHz > 20f }
+            val avgPitch = if (pitched.isNotEmpty()) pitched.map { it.pitchHz }.average().toFloat() else 0f
+            val avgConf = ph.events.map { it.confidence }.average().toFloat()
+            val prevInst = phrases.getOrNull(pIdx - 1)?.instrument
+            val activeReason = when {
+                pIdx == 0 -> "Prioritas melodi utama: ${ph.instrument.displayName} (pengiring ditekan)"
+                prevInst != null && prevInst != ph.instrument ->
+                    "Pergantian melodi utama: ${prevInst.shortLabel} → ${ph.instrument.displayName}"
+                else -> "Melodi utama kembali aktif: ${ph.instrument.displayName}"
+            }
+            segments.add(
+                MelodyActivitySegment(
+                    startMs = phStart,
+                    endMs = phEnd,
+                    state = MelodyActivityState.MELODY_ACTIVE,
+                    instrument = ph.instrument,
+                    avgPitchHz = avgPitch,
+                    avgConfidence = avgConf,
+                    reason = activeReason,
+                )
+            )
+            cursorMs = phEnd
+        }
+
+        if (totalMs - cursorMs >= 250L) {
+            val gapDurSec = (totalMs - cursorMs) / 1000f
+            val fillerInst = chooseFillerInstrument(accompanimentEvents, cursorMs, totalMs)
+            val reason = if (fillerInst == LeadInstrument.NONE) {
+                "Outro setelah melodi selesai (${"%.1f".format(gapDurSec)}s, hening)"
+            } else {
+                "Melodi utama berakhir (jeda ${"%.1f".format(gapDurSec)}s) → pengisi: ${fillerInst.displayName}"
+            }
+            segments.add(
+                MelodyActivitySegment(
+                    startMs = cursorMs,
+                    endMs = totalMs,
+                    state = MelodyActivityState.MELODY_INACTIVE,
+                    instrument = fillerInst,
+                    avgPitchHz = 0f,
+                    avgConfidence = 0f,
+                    reason = reason,
+                )
+            )
+        }
+
+        return segments
+    }
+
+    private fun hasSustainedMelodyContourBetween(
+        frames: List<SpectralFrame>,
+        contourHz: FloatArray,
+        startMs: Long,
+        endMs: Long,
+    ): Boolean {
+        if (frames.isEmpty() || endMs <= startMs) return false
+        var activeFrames = 0
+        var totalFrames = 0
+        for (i in frames.indices) {
+            val t = frames[i].timeMs
+            if (t < startMs) continue
+            if (t > endMs) break
+            totalFrames++
+            if (contourHz[i] > 0f && frames[i].pitchConfidence >= 0.36f && frames[i].spectralFlatness < 0.48f) {
+                activeFrames++
+            }
+        }
+        return totalFrames >= 4 && activeFrames >= (totalFrames * 0.65f).toInt()
+    }
+
+    private fun chooseFillerInstrument(
+        accompanimentEvents: List<DetectedOnset>,
+        startMs: Long,
+        endMs: Long,
+    ): LeadInstrument {
+        val inRange = accompanimentEvents.filter { it.timeMs in startMs..endMs }
+        if (inRange.isEmpty()) return LeadInstrument.NONE
+        return when {
+            inRange.any { it.instrument == LeadInstrument.SECONDARY_MELODY } -> LeadInstrument.SECONDARY_MELODY
+            inRange.any { it.instrument == LeadInstrument.DRUMS || it.source == NoteSource.DRUM } -> LeadInstrument.DRUMS
+            else -> LeadInstrument.RHYTHM_ACC
+        }
     }
 
     fun pitchHzToNorm(hz: Float): Float {

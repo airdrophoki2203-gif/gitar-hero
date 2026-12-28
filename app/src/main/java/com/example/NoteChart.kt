@@ -121,6 +121,60 @@ enum class NoteSource {
     }
 }
 
+/**
+ * Klasifikasi sumber instrumen dominan berbasis ciri spektral, harmonik, attack, dan sustain.
+ * Digunakan oleh sistem Lead Melody Priority untuk memisahkan jalur melodi utama vs pengiring.
+ */
+enum class LeadInstrument(
+    val displayName: String,
+    val shortLabel: String,
+    val isLeadCapable: Boolean,
+) {
+    GUITAR_LEAD("Gitar Lead / Solo", "GITAR", true),
+    PIANO_KEYS("Piano / Keyboard", "PIANO", true),
+    TRUMPET_BRASS("Terompet / Brass", "TRMPT", true),
+    SAXOPHONE("Saksofon", "SAX", true),
+    VIOLIN_STRINGS("Biola / Strings", "BIOLA", true),
+    FLUTE_WOODWIND("Flute / Tiup", "FLUTE", true),
+    SYNTH_LEAD("Synth Lead", "SYNTH", true),
+    MELODIC_BASS("Bass Melodis", "BASS", true),
+    SECONDARY_MELODY("Melodi Sekunder", "SEKUN", false),
+    DRUMS("Drum / Perkusi", "DRUM", false),
+    RHYTHM_ACC("Ritme / Pengiring", "RITME", false),
+    NONE("Jeda / Hening", "HENING", false);
+
+    companion object {
+        fun fromName(name: String?): LeadInstrument =
+            entries.firstOrNull { it.name == name } ?: NONE
+    }
+}
+
+/**
+ * Status aktivitas melodi utama pada rentang waktu tertentu.
+ */
+enum class MelodyActivityState(val label: String) {
+    MELODY_ACTIVE("MELODY ACTIVE"),
+    MELODY_INACTIVE("MELODY INACTIVE");
+
+    companion object {
+        fun fromName(name: String?): MelodyActivityState =
+            entries.firstOrNull { it.name == name } ?: MELODY_INACTIVE
+    }
+}
+
+/**
+ * Segmen status aktivitas melodi utama beserta instrumen prioritas dan alasan pergantian sumber.
+ */
+data class MelodyActivitySegment(
+    val startMs: Long,
+    val endMs: Long,
+    val state: MelodyActivityState,
+    val instrument: LeadInstrument,
+    val avgPitchHz: Float = 0f,
+    val avgConfidence: Float = 0f,
+    val reason: String = "",
+)
+
 data class Note(
     val id: Long,
     val timeMs: Long,
@@ -131,6 +185,10 @@ data class Note(
     val source: NoteSource = NoteSource.MELODY,
     val pitchHz: Float = 0f,
     val confidence: Float = 0.7f,
+    val instrument: LeadInstrument = LeadInstrument.NONE,
+    val isFiller: Boolean = false,
+    val activityState: MelodyActivityState = MelodyActivityState.MELODY_ACTIVE,
+    val switchReason: String = "",
 )
 
 data class SectionCoverage(
@@ -153,6 +211,9 @@ data class ChartValidationReport(
     val rejectedLowConfidenceCount: Int = 0,
     val sections: List<SectionCoverage> = emptyList(),
     val summaryNote: String = "",
+    val activeSegmentCount: Int = 0,
+    val inactiveSegmentCount: Int = 0,
+    val primaryInstruments: List<String> = emptyList(),
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("totalNotes", totalNotes)
@@ -164,6 +225,11 @@ data class ChartValidationReport(
         put("avgConfidence", avgConfidence.toDouble())
         put("rejectedLowConfidenceCount", rejectedLowConfidenceCount)
         put("summaryNote", summaryNote)
+        put("activeSegmentCount", activeSegmentCount)
+        put("inactiveSegmentCount", inactiveSegmentCount)
+        val piArr = JSONArray()
+        for (p in primaryInstruments) piArr.put(p)
+        put("primaryInstruments", piArr)
         val arr = JSONArray()
         for (s in sections) {
             arr.put(
@@ -199,6 +265,11 @@ data class ChartValidationReport(
                     )
                 }
             }
+            val pi = ArrayList<String>()
+            val piArr = obj.optJSONArray("primaryInstruments")
+            if (piArr != null) {
+                for (i in 0 until piArr.length()) pi.add(piArr.optString(i, ""))
+            }
             return ChartValidationReport(
                 totalNotes = obj.optInt("totalNotes", 0),
                 melodyNotes = obj.optInt("melodyNotes", 0),
@@ -210,6 +281,9 @@ data class ChartValidationReport(
                 rejectedLowConfidenceCount = obj.optInt("rejectedLowConfidenceCount", 0),
                 sections = sec,
                 summaryNote = obj.optString("summaryNote", ""),
+                activeSegmentCount = obj.optInt("activeSegmentCount", 0),
+                inactiveSegmentCount = obj.optInt("inactiveSegmentCount", 0),
+                primaryInstruments = pi.filter { it.isNotBlank() },
             )
         }
     }
@@ -217,8 +291,8 @@ data class ChartValidationReport(
 
 /**
  * Snapshot diagnostik ringan untuk Mode Debug Audio:
- * waveform, spektrogram log 24-pita, kontur pitch melodi, confidence curve, dan marker onset.
- * Disimpan terpisah dari NoteChart agar tidak membebani memori gameplay.
+ * waveform, spektrogram log 24-pita, kontur pitch melodi, confidence curve, status MELODY ACTIVE/INACTIVE,
+ * instrumen yang diprioritaskan, dan dua jalur data terpisah (lead melody vs accompaniment).
  */
 data class AudioDebugData(
     val durationMs: Long,
@@ -234,6 +308,10 @@ data class AudioDebugData(
     val onsets: List<DetectedOnset> = emptyList(),
     val waveformPeaks: List<Float> = emptyList(),
     val validation: ChartValidationReport? = null,
+    val activitySegments: List<MelodyActivitySegment> = emptyList(),
+    val leadMelodyOnsets: List<DetectedOnset> = emptyList(),
+    val accompanimentOnsets: List<DetectedOnset> = emptyList(),
+    val contourInstruments: Array<LeadInstrument> = emptyArray(),
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -246,9 +324,13 @@ data class AudioDebugData(
             contourPitchHz.contentEquals(other.contourPitchHz) &&
             contourConfidence.contentEquals(other.contourConfidence) &&
             melodyActive.contentEquals(other.melodyActive) &&
+            contourInstruments.contentEquals(other.contourInstruments) &&
             onsets == other.onsets &&
             waveformPeaks == other.waveformPeaks &&
-            validation == other.validation
+            validation == other.validation &&
+            activitySegments == other.activitySegments &&
+            leadMelodyOnsets == other.leadMelodyOnsets &&
+            accompanimentOnsets == other.accompanimentOnsets
     }
 
     override fun hashCode(): Int {
@@ -350,6 +432,10 @@ data class NoteChart(
                     put("source", n.source.name)
                     if (n.pitchHz > 0f) put("pitchHz", n.pitchHz.toDouble())
                     put("conf", n.confidence.toDouble())
+                    put("inst", n.instrument.name)
+                    if (n.isFiller) put("filler", true)
+                    put("astate", n.activityState.name)
+                    if (n.switchReason.isNotEmpty()) put("sreason", n.switchReason)
                 }
             )
         }
@@ -384,6 +470,10 @@ data class NoteChart(
                             source = NoteSource.fromName(o.optString("source")),
                             pitchHz = o.optDouble("pitchHz", 0.0).toFloat(),
                             confidence = o.optDouble("conf", 0.7).toFloat(),
+                            instrument = LeadInstrument.fromName(o.optString("inst")),
+                            isFiller = o.optBoolean("filler", false),
+                            activityState = MelodyActivityState.fromName(o.optString("astate", MelodyActivityState.MELODY_ACTIVE.name)),
+                            switchReason = o.optString("sreason", ""),
                         )
                     )
                 }
@@ -427,7 +517,7 @@ data class NoteChart(
  * 2) Cache chart jadi & chart hasil edit manual (JSON) agar lagu langsung siap dimainkan.
  */
 object ChartStorage {
-    const val CACHE_VERSION = 8
+    const val CACHE_VERSION = 9
 
     private fun chartsDir(context: Context): File =
         File(context.filesDir, "charts").apply { if (!exists()) mkdirs() }
@@ -533,7 +623,79 @@ object ChartStorage {
         return TrackCacheStatus.NOT_ANALYZED
     }
 
-    // ---- Analysis Cache (Onset, BPM, BeatGrid, Waveform) ----
+    // ---- Analysis Cache (Dual-Stream: Lead Melody + Accompaniment + Activity Segments + BPM + Waveform) ----
+    private fun onsetToJson(o: DetectedOnset): JSONObject = JSONObject().apply {
+        put("t", o.timeMs)
+        put("s", o.strength.toDouble())
+        put("b", o.bassRatio.toDouble())
+        put("m", o.midRatio.toDouble())
+        put("h", o.highRatio.toDouble())
+        put("c", o.centroidNorm.toDouble())
+        if (o.sustainMs > 0L) put("u", o.sustainMs)
+        put("src", o.source.name)
+        put("ms", o.melodyScore.toDouble())
+        put("ds", o.drumScore.toDouble())
+        if (o.pitchHz > 0f) put("ph", o.pitchHz.toDouble())
+        if (o.pitchConfidence > 0f) put("pc", o.pitchConfidence.toDouble())
+        put("hr", o.harmonicRatio.toDouble())
+        put("sf", o.spectralFlatness.toDouble())
+        if (o.isChordLike) put("ch", true)
+        if (o.polyPitchCount > 1) put("pp", o.polyPitchCount)
+        put("sl", o.salience.toDouble())
+        if (o.isLegatoTransition) put("lg", true)
+        put("lp", o.localProminence.toDouble())
+        put("cf", o.confidence.toDouble())
+        put("inst", o.instrument.name)
+        if (o.isFiller) put("fl", true)
+        if (o.switchReason.isNotEmpty()) put("sr", o.switchReason)
+    }
+
+    private fun onsetFromJson(o: JSONObject): DetectedOnset = DetectedOnset(
+        timeMs = o.getLong("t"),
+        strength = o.optDouble("s", 0.5).toFloat(),
+        bassRatio = o.optDouble("b", 0.33).toFloat(),
+        midRatio = o.optDouble("m", 0.33).toFloat(),
+        highRatio = o.optDouble("h", 0.33).toFloat(),
+        centroidNorm = o.optDouble("c", 0.5).toFloat(),
+        sustainMs = o.optLong("u", 0L),
+        source = NoteSource.fromName(o.optString("src")),
+        melodyScore = o.optDouble("ms", o.optDouble("gs", 0.5)).toFloat(),
+        drumScore = o.optDouble("ds", 0.2).toFloat(),
+        pitchHz = o.optDouble("ph", 0.0).toFloat(),
+        pitchConfidence = o.optDouble("pc", 0.0).toFloat(),
+        harmonicRatio = o.optDouble("hr", 0.5).toFloat(),
+        spectralFlatness = o.optDouble("sf", 0.3).toFloat(),
+        isChordLike = o.optBoolean("ch", false),
+        polyPitchCount = o.optInt("pp", 1),
+        salience = o.optDouble("sl", 0.5).toFloat(),
+        isLegatoTransition = o.optBoolean("lg", false),
+        localProminence = o.optDouble("lp", o.optDouble("s", 0.5)).toFloat(),
+        confidence = o.optDouble("cf", 0.7).toFloat(),
+        instrument = LeadInstrument.fromName(o.optString("inst")),
+        isFiller = o.optBoolean("fl", false),
+        switchReason = o.optString("sr", ""),
+    )
+
+    private fun segmentToJson(s: MelodyActivitySegment): JSONObject = JSONObject().apply {
+        put("s", s.startMs)
+        put("e", s.endMs)
+        put("st", s.state.name)
+        put("in", s.instrument.name)
+        if (s.avgPitchHz > 0f) put("p", s.avgPitchHz.toDouble())
+        put("c", s.avgConfidence.toDouble())
+        if (s.reason.isNotEmpty()) put("r", s.reason)
+    }
+
+    private fun segmentFromJson(o: JSONObject): MelodyActivitySegment = MelodyActivitySegment(
+        startMs = o.optLong("s", 0L),
+        endMs = o.optLong("e", 0L),
+        state = MelodyActivityState.fromName(o.optString("st")),
+        instrument = LeadInstrument.fromName(o.optString("in")),
+        avgPitchHz = o.optDouble("p", 0.0).toFloat(),
+        avgConfidence = o.optDouble("c", 0.0).toFloat(),
+        reason = o.optString("r", ""),
+    )
+
     fun saveAnalysis(context: Context, cacheKey: String, result: AnalysisResult) {
         try {
             val obj = JSONObject().apply {
@@ -543,33 +705,20 @@ object ChartStorage {
                 put("durationMs", result.durationMs)
 
                 val onsetsArr = JSONArray()
-                for (o in result.onsets) {
-                    onsetsArr.put(
-                        JSONObject().apply {
-                            put("t", o.timeMs)
-                            put("s", o.strength.toDouble())
-                            put("b", o.bassRatio.toDouble())
-                            put("m", o.midRatio.toDouble())
-                            put("h", o.highRatio.toDouble())
-                            put("c", o.centroidNorm.toDouble())
-                            if (o.sustainMs > 0L) put("u", o.sustainMs)
-                            put("src", o.source.name)
-                            put("ms", o.melodyScore.toDouble())
-                            put("ds", o.drumScore.toDouble())
-                            if (o.pitchHz > 0f) put("ph", o.pitchHz.toDouble())
-                            if (o.pitchConfidence > 0f) put("pc", o.pitchConfidence.toDouble())
-                            put("hr", o.harmonicRatio.toDouble())
-                            put("sf", o.spectralFlatness.toDouble())
-                            if (o.isChordLike) put("ch", true)
-                            if (o.polyPitchCount > 1) put("pp", o.polyPitchCount)
-                            put("sl", o.salience.toDouble())
-                            if (o.isLegatoTransition) put("lg", true)
-                            put("lp", o.localProminence.toDouble())
-                            put("cf", o.confidence.toDouble())
-                        }
-                    )
-                }
+                for (o in result.onsets) onsetsArr.put(onsetToJson(o))
                 put("onsets", onsetsArr)
+
+                val leadArr = JSONArray()
+                for (o in result.leadMelodyOnsets) leadArr.put(onsetToJson(o))
+                put("leadOnsets", leadArr)
+
+                val accArr = JSONArray()
+                for (o in result.accompanimentOnsets) accArr.put(onsetToJson(o))
+                put("accOnsets", accArr)
+
+                val segArr = JSONArray()
+                for (s in result.activitySegments) segArr.put(segmentToJson(s))
+                put("activitySegments", segArr)
 
                 val beatArr = JSONArray()
                 for (b in result.beatGridMs) beatArr.put(b)
@@ -593,33 +742,22 @@ object ChartStorage {
             val onsets = ArrayList<DetectedOnset>()
             val onsetsArr = obj.optJSONArray("onsets")
             if (onsetsArr != null) {
-                for (i in 0 until onsetsArr.length()) {
-                    val o = onsetsArr.getJSONObject(i)
-                    onsets.add(
-                        DetectedOnset(
-                            timeMs = o.getLong("t"),
-                            strength = o.optDouble("s", 0.5).toFloat(),
-                            bassRatio = o.optDouble("b", 0.33).toFloat(),
-                            midRatio = o.optDouble("m", 0.33).toFloat(),
-                            highRatio = o.optDouble("h", 0.33).toFloat(),
-                            centroidNorm = o.optDouble("c", 0.5).toFloat(),
-                            sustainMs = o.optLong("u", 0L),
-                            source = NoteSource.fromName(o.optString("src")),
-                            melodyScore = o.optDouble("ms", o.optDouble("gs", 0.5)).toFloat(),
-                            drumScore = o.optDouble("ds", 0.2).toFloat(),
-                            pitchHz = o.optDouble("ph", 0.0).toFloat(),
-                            pitchConfidence = o.optDouble("pc", 0.0).toFloat(),
-                            harmonicRatio = o.optDouble("hr", 0.5).toFloat(),
-                            spectralFlatness = o.optDouble("sf", 0.3).toFloat(),
-                            isChordLike = o.optBoolean("ch", false),
-                            polyPitchCount = o.optInt("pp", 1),
-                            salience = o.optDouble("sl", 0.5).toFloat(),
-                            isLegatoTransition = o.optBoolean("lg", false),
-                            localProminence = o.optDouble("lp", o.optDouble("s", 0.5)).toFloat(),
-                            confidence = o.optDouble("cf", 0.7).toFloat(),
-                        )
-                    )
-                }
+                for (i in 0 until onsetsArr.length()) onsets.add(onsetFromJson(onsetsArr.getJSONObject(i)))
+            }
+            val leadOnsets = ArrayList<DetectedOnset>()
+            val leadArr = obj.optJSONArray("leadOnsets")
+            if (leadArr != null) {
+                for (i in 0 until leadArr.length()) leadOnsets.add(onsetFromJson(leadArr.getJSONObject(i)))
+            }
+            val accOnsets = ArrayList<DetectedOnset>()
+            val accArr = obj.optJSONArray("accOnsets")
+            if (accArr != null) {
+                for (i in 0 until accArr.length()) accOnsets.add(onsetFromJson(accArr.getJSONObject(i)))
+            }
+            val segments = ArrayList<MelodyActivitySegment>()
+            val segArr = obj.optJSONArray("activitySegments")
+            if (segArr != null) {
+                for (i in 0 until segArr.length()) segments.add(segmentFromJson(segArr.getJSONObject(i)))
             }
             val beats = ArrayList<Long>()
             val beatArr = obj.optJSONArray("beatGridMs")
@@ -632,7 +770,7 @@ object ChartStorage {
                 for (i in 0 until waveArr.length()) waves.add(waveArr.getDouble(i).toFloat())
             }
             val durationMs = obj.optLong("durationMs", 0L)
-            if (durationMs <= 0L || (onsets.isEmpty() && beats.isEmpty())) return null
+            if (durationMs <= 0L || (onsets.isEmpty() && leadOnsets.isEmpty() && accOnsets.isEmpty() && beats.isEmpty())) return null
             AnalysisResult(
                 bpm = obj.optDouble("bpm", 120.0).toFloat(),
                 durationMs = durationMs,
@@ -640,6 +778,9 @@ object ChartStorage {
                 beatGridMs = beats,
                 waveformPeaks = waves,
                 bpmConfidence = obj.optDouble("bpmConfidence", 0.7).toFloat(),
+                leadMelodyOnsets = leadOnsets,
+                accompanimentOnsets = accOnsets,
+                activitySegments = segments,
             )
         } catch (_: Exception) {
             null
@@ -655,7 +796,6 @@ object ChartStorage {
                 put("bands", data.spectrogramBands)
                 put("minHz", data.spectrogramMinHz.toDouble())
                 put("maxHz", data.spectrogramMaxHz.toDouble())
-                // Kuantisasi 0..255 ke string hex sangat kompak (~10-14KB untuk seluruh lagu)
                 val hex = StringBuilder(data.spectrogramValues.size * 2)
                 for (v in data.spectrogramValues) {
                     val q = (v.coerceIn(0f, 1f) * 255f).toInt()
@@ -667,16 +807,24 @@ object ChartStorage {
                 val pArr = JSONArray()
                 val cArr = JSONArray()
                 val aArr = JSONArray()
+                val iArr = JSONArray()
                 for (i in data.contourTimesMs.indices) {
                     tArr.put(data.contourTimesMs[i])
                     pArr.put(data.contourPitchHz[i].toDouble())
                     cArr.put(data.contourConfidence[i].toDouble())
                     aArr.put(if (data.melodyActive.getOrElse(i) { false }) 1 else 0)
+                    iArr.put(data.contourInstruments.getOrElse(i) { LeadInstrument.NONE }.name)
                 }
                 put("ct", tArr)
                 put("cp", pArr)
                 put("cc", cArr)
                 put("ca", aArr)
+                put("ci", iArr)
+
+                val segArr = JSONArray()
+                for (s in data.activitySegments) segArr.put(segmentToJson(s))
+                put("segments", segArr)
+
                 if (data.validation != null) {
                     put("validation", data.validation.toJson())
                 }
@@ -707,11 +855,18 @@ object ChartStorage {
             val pArr = obj.optJSONArray("cp") ?: JSONArray()
             val cArr = obj.optJSONArray("cc") ?: JSONArray()
             val aArr = obj.optJSONArray("ca") ?: JSONArray()
+            val iArr = obj.optJSONArray("ci") ?: JSONArray()
             val len = tArr.length()
             val times = LongArray(len) { tArr.optLong(it, 0L) }
             val pitches = FloatArray(len) { pArr.optDouble(it, 0.0).toFloat() }
             val confs = FloatArray(len) { cArr.optDouble(it, 0.0).toFloat() }
             val actives = BooleanArray(len) { aArr.optInt(it, 0) == 1 }
+            val insts = Array(len) { LeadInstrument.fromName(iArr.optString(it, LeadInstrument.NONE.name)) }
+            val segs = ArrayList<MelodyActivitySegment>()
+            val segArr = obj.optJSONArray("segments")
+            if (segArr != null) {
+                for (i in 0 until segArr.length()) segs.add(segmentFromJson(segArr.getJSONObject(i)))
+            }
             val valObj = obj.optJSONObject("validation")
             AudioDebugData(
                 durationMs = obj.optLong("durationMs", analysis?.durationMs ?: 0L),
@@ -727,6 +882,10 @@ object ChartStorage {
                 onsets = analysis?.onsets ?: emptyList(),
                 waveformPeaks = analysis?.waveformPeaks ?: emptyList(),
                 validation = valObj?.let { ChartValidationReport.fromJson(it) },
+                activitySegments = segs.ifEmpty { analysis?.activitySegments ?: emptyList() },
+                leadMelodyOnsets = analysis?.leadMelodyOnsets ?: emptyList(),
+                accompanimentOnsets = analysis?.accompanimentOnsets ?: emptyList(),
+                contourInstruments = insts,
             )
         } catch (_: Exception) {
             null

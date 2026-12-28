@@ -507,7 +507,14 @@ class BeatMp3ViewModel(application: Application) : AndroidViewModel(application)
 
                 val validation = noteGenerator.lastValidationReport ?: ChartValidator.validate(chart, analysis)
                 val finalDebug = (debugData ?: ChartStorage.loadDebugData(app, key, analysis))
-                    ?.copy(onsets = analysis.onsets, waveformPeaks = analysis.waveformPeaks, validation = validation)
+                    ?.copy(
+                        onsets = analysis.onsets,
+                        waveformPeaks = analysis.waveformPeaks,
+                        validation = validation,
+                        activitySegments = analysis.activitySegments,
+                        leadMelodyOnsets = analysis.leadMelodyOnsets,
+                        accompanimentOnsets = analysis.accompanimentOnsets,
+                    )
                 if (finalDebug != null) {
                     memoryDebugCache[key] = finalDebug
                     ChartStorage.saveDebugData(app, key, finalDebug)

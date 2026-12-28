@@ -5,9 +5,9 @@ import kotlin.math.ln
 import kotlin.math.max
 
 /**
- * Validator hasil NoteChart terhadap timestamp deteksi audio asli.
- * Memastikan tidak ada not karangan, tidak ada pergeseran ke grid BPM, dan memeriksa
- * cakupan melodi dari Intro hingga Outro untuk ditampilkan di Mode Debug Audio.
+ * Validator hasil NoteChart terhadap timestamp deteksi audio asli & aturan Lead Melody Priority.
+ * Memastikan tidak ada not karangan, tidak ada pergeseran ke grid BPM, tidak ada tabrakan
+ * pengiring vs melodi utama, dan melaporkan instrumen prioritas + jumlah segmen aktif/inaktif.
  */
 object ChartValidator {
 
@@ -17,9 +17,15 @@ object ChartValidator {
         rejectedLowConfidenceCount: Int = 0,
     ): ChartValidationReport {
         val totalNotes = chart.notes.size
-        val melodyNotes = chart.notes.count { it.source == NoteSource.MELODY || it.source == NoteSource.GUITAR }
-        val secondaryNotes = chart.notes.count { it.source == NoteSource.SECONDARY }
+        val melodyNotes = chart.notes.count { !it.isFiller && it.source.isMelodic }
+        val secondaryNotes = chart.notes.count { it.source == NoteSource.SECONDARY || (it.isFiller && it.source.isMelodic) }
         val drumNotes = chart.notes.count { it.source == NoteSource.DRUM }
+
+        val referenceOnsets = if (analysis.leadMelodyOnsets.isNotEmpty() || analysis.accompanimentOnsets.isNotEmpty()) {
+            (analysis.leadMelodyOnsets + analysis.accompanimentOnsets).sortedBy { it.timeMs }
+        } else {
+            analysis.onsets
+        }
 
         var alignedCount = 0
         var maxErr = 0L
@@ -27,10 +33,10 @@ object ChartValidator {
 
         for (note in chart.notes) {
             confSum += note.confidence
-            val nearestErr = if (analysis.onsets.isEmpty()) {
+            val nearestErr = if (referenceOnsets.isEmpty()) {
                 Long.MAX_VALUE
             } else {
-                findNearestOnsetErrorMs(analysis.onsets, note.timeMs)
+                findNearestOnsetErrorMs(referenceOnsets, note.timeMs)
             }
             if (nearestErr <= 12L) alignedCount++
             if (nearestErr != Long.MAX_VALUE && nearestErr > maxErr) maxErr = nearestErr
@@ -39,7 +45,6 @@ object ChartValidator {
         val alignedPct = if (totalNotes > 0) (alignedCount * 100f / totalNotes) else 100f
         val avgConf = if (totalNotes > 0) (confSum / totalNotes) else 0f
 
-        // Bagi lagu menjadi 5 segmen struktural untuk memeriksa cakupan Intro..Outro
         val dur = chart.durationMs.coerceAtLeast(1L)
         val labels = arrayOf("Intro", "Verse", "Reff", "Interlude", "Outro")
         val sections = ArrayList<SectionCoverage>(5)
@@ -55,14 +60,24 @@ object ChartValidator {
             sections.add(SectionCoverage(labels[i], start, end, melC, drmC, secConf))
         }
 
+        val activeSegs = analysis.activitySegments.count { it.state == MelodyActivityState.MELODY_ACTIVE }
+        val inactiveSegs = analysis.activitySegments.count { it.state == MelodyActivityState.MELODY_INACTIVE }
+        val primaryInsts = chart.notes
+            .filter { !it.isFiller && it.instrument.isLeadCapable }
+            .groupingBy { it.instrument.shortLabel }
+            .eachCount()
+            .entries
+            .sortedByDescending { it.value }
+            .map { "${it.key}(${it.value})" }
+
         val emptySections = sections.filter { it.melodyNotes + it.drumNotes == 0 }.map { it.label }
-        val drumHeavy = sections.filter { it.drumNotes > it.melodyNotes && it.drumNotes >= 3 }.map { it.label }
         val summary = when {
-            totalNotes == 0 -> "Tidak ada not terdeteksi — audio mungkin terlalu sunyi atau tidak memiliki melodi jelas."
+            totalNotes == 0 -> "Tidak ada not terdeteksi — audio mungkin terlalu sunyi atau hening."
             alignedPct < 98f -> "Peringatan: ${"%.1f".format(alignedPct)}% not selaras onset (cek edit manual)."
-            emptySections.isNotEmpty() -> "Selaras ${"%.0f".format(alignedPct)}% • Bagian hening/minim: ${emptySections.joinToString(", ")}."
-            drumHeavy.isNotEmpty() -> "Selaras ${"%.0f".format(alignedPct)}% • Dominan drum di: ${drumHeavy.joinToString(", ")}."
-            else -> "Valid ${"%.0f".format(alignedPct)}% • Melodi aktif merata dari Intro sampai Outro."
+            melodyNotes == 0 && drumNotes > 0 -> "Mode pengisi drum penuh ($drumNotes note) — tidak ada melodi utama."
+            primaryInsts.isNotEmpty() -> "Prioritas: ${primaryInsts.joinToString(", ")} • Aktif:$activeSegs Jeda:$inactiveSegs" +
+                if (emptySections.isNotEmpty()) " • Hening:${emptySections.joinToString(",")}" else ""
+            else -> "Valid ${"%.0f".format(alignedPct)}% • M:$melodyNotes Pengisi:${secondaryNotes + drumNotes}"
         }
 
         return ChartValidationReport(
@@ -76,6 +91,9 @@ object ChartValidator {
             rejectedLowConfidenceCount = rejectedLowConfidenceCount,
             sections = sections,
             summaryNote = summary,
+            activeSegmentCount = activeSegs,
+            inactiveSegmentCount = inactiveSegs,
+            primaryInstruments = primaryInsts,
         )
     }
 
@@ -94,14 +112,27 @@ object ChartValidator {
 }
 
 /**
- * NoteGenerator v6 — Chart Melodi Adaptif Lokal, Validasi Onset Asli, Tanpa Filler BPM:
- * - Memakai `localProminence` dan `confidence` sehingga intro/verse/interlude/solo yang lebih lembut
- *   TIDAK terhapus oleh kerasnya reff/chorus!
- * - Menolak artefak berkeyakinan sangat rendah (`confidence < 0.22f`) alih-alih mengarang not.
- * - Mempertahankan timestamp nada asli (zero BPM-grid snapping), durasi sustain, & pitch MIDI lintas-instrumen.
- * - Melodi selalu prioritas utama; drum hanya menjadi alternatif saat melodi benar-benar tidak aktif.
+ * NoteGenerator v9 — Lead Melody Priority Generator:
+ *
+ * ATURAN KETAT:
+ * 1. Jalur Melodi Utama (`analysis.leadMelodyOnsets`) SELALU menjadi sumber note pertama.
+ * 2. Jalur Instrumen Pengiring (`analysis.accompanimentOnsets`) HANYA boleh dipakai pada segmen
+ *    `MELODY_INACTIVE` yang cukup panjang, dengan urutan prioritas:
+ *    (1) Melodi sekunder -> (2) Drum/perkusi -> (3) Ritme lainnya.
+ * 3. Tidak ada penyeimbang warna yang mengacak urutan pitch melodi!
+ * 4. Tidak ada chord palsu / note tambahan buatan!
+ * 5. Posisi lane mengikuti pitch MIDI asli secara linear (nada naik -> lane naik, nada turun -> lane turun,
+ *    nada sama -> lane sama).
+ * 6. Nada panjang menjadi hold note; nada cepat tetap berdekatan; jeda melodi hening tidak diisi paksa.
+ * 7. Timestamp 100% asli dari serangan audio (nol BPM-grid snapping).
  */
 class NoteGenerator {
+
+    companion object {
+        private const val FILLER_GUARD_BEFORE_LEAD_MS = 280L
+        private const val FILLER_GUARD_AFTER_LEAD_MS = 380L
+        private const val MIN_MIDI_SPAN = 8f
+    }
 
     var lastValidationReport: ChartValidationReport? = null
         private set
@@ -116,48 +147,51 @@ class NoteGenerator {
         val laneCountActive = maxLane + 1
         val durationSec = (analysis.durationMs / 1000f).coerceAtLeast(4f)
 
-        // Ambang keyakinan minimal agar noise lemah tidak menjadi not palsu
+        // Gunakan 2 jalur terpisah jika tersedia (v9+); fallback ke onsets legacy hanya untuk data lama
+        val rawLeadStream = if (analysis.leadMelodyOnsets.isNotEmpty() || analysis.accompanimentOnsets.isNotEmpty()) {
+            analysis.leadMelodyOnsets.sortedBy { it.timeMs }
+        } else {
+            analysis.onsets.filter { it.source.isMelodic && !it.isFiller }.sortedBy { it.timeMs }
+        }
+        val rawAccStream = if (analysis.leadMelodyOnsets.isNotEmpty() || analysis.accompanimentOnsets.isNotEmpty()) {
+            analysis.accompanimentOnsets.sortedBy { it.timeMs }
+        } else {
+            analysis.onsets.filter { it.source == NoteSource.DRUM || it.isFiller }.sortedBy { it.timeMs }
+        }
+
         val minConfidence = when (difficulty) {
             Difficulty.EASY -> 0.34f
             Difficulty.NORMAL -> 0.27f
             Difficulty.HARD -> 0.22f
             Difficulty.EXPERT -> 0.18f
         }
-        // Gunakan gabungan kekuatan global & prominensi lokal agar intro lembut tetap lolos!
         val minScore = difficulty.energyThreshold * 0.78f
         var rejectedLowConf = 0
 
-        var candidateOnsets = analysis.onsets.filter { onset ->
+        // ---- PRIORITAS 1: Filter jalur MELODI UTAMA saja ----
+        val filteredLead = ArrayList<DetectedOnset>(rawLeadStream.size)
+        for (onset in rawLeadStream) {
             val effectiveEnergy = max(onset.strength, onset.localProminence * 0.88f)
-            val confOk = onset.confidence >= minConfidence || (onset.source.isMelodic && onset.pitchConfidence >= 0.45f)
+            val confOk = onset.confidence >= minConfidence || (onset.pitchConfidence >= 0.45f && onset.pitchHz > 20f)
             val energyOk = if (onset.isLegatoTransition) effectiveEnergy >= minScore * 0.76f else effectiveEnergy >= minScore
-            val keep = confOk && energyOk
-            if (!keep) rejectedLowConf++
-            keep
-        }
-
-        if (candidateOnsets.size < 4 && analysis.onsets.isNotEmpty()) {
-            val fallbackConf = analysis.onsets.filter { it.confidence >= 0.24f }
-            if (fallbackConf.isNotEmpty()) {
-                val p30 = fallbackConf.map { max(it.strength, it.localProminence) }.sorted()[(fallbackConf.size * 0.30f).toInt()]
-                candidateOnsets = fallbackConf.filter { max(it.strength, it.localProminence) >= p30 }
+            if (confOk && energyOk) {
+                filteredLead.add(onset)
+            } else {
+                rejectedLowConf++
             }
         }
 
-        // Batasi hanya bila terlalu ekstrem padat agar tetap nyaman dimainkan pada difficulty terkait
-        val maxAllowed = (durationSec * difficulty.maxNotesPerSec).toInt().coerceAtLeast(32)
-        if (candidateOnsets.size > maxAllowed) {
-            val sortedByPriority = candidateOnsets.sortedWith(
-                compareByDescending<DetectedOnset> {
-                    when (it.source) {
-                        NoteSource.MELODY, NoteSource.GUITAR -> 2
-                        NoteSource.SECONDARY -> 1
-                        NoteSource.DRUM -> 0
-                    }
-                }
-                    .thenByDescending { it.confidence * 0.45f + it.salience * 0.25f + it.strength * 0.30f }
-            ).take(maxAllowed)
-            candidateOnsets = sortedByPriority.sortedBy { it.timeMs }
+        // Bila ambang terlalu ketat pada audio lembut, selamatkan melodi asli yang berkeyakinan layak
+        val leadBase = if (filteredLead.size < 4 && rawLeadStream.isNotEmpty()) {
+            val fallbackConf = rawLeadStream.filter { it.confidence >= 0.24f }
+            if (fallbackConf.isNotEmpty()) {
+                val p30 = fallbackConf.map { max(it.strength, it.localProminence) }.sorted()[(fallbackConf.size * 0.30f).toInt()]
+                fallbackConf.filter { max(it.strength, it.localProminence) >= p30 }
+            } else {
+                rawLeadStream
+            }
+        } else {
+            filteredLead
         }
 
         val minSpacingForDiff = when (difficulty) {
@@ -167,91 +201,134 @@ class NoteGenerator {
             Difficulty.EXPERT -> 78L
         }
 
-        // Saring bentrokan rapat dengan mempertahankan serangan yang lebih kuat & berkeyakinan lebih tinggi
-        val spacedOnsets = ArrayList<DetectedOnset>(candidateOnsets.size)
-        for (o in candidateOnsets) {
-            val prev = spacedOnsets.lastOrNull()
-            if (prev == null || (o.timeMs - prev.timeMs) >= minSpacingForDiff) {
-                spacedOnsets.add(o)
-            } else {
-                // Melodi selalu menang atas fallback drum dalam jendela jarak yang sama
-                val curBeatsPrev = when {
-                    o.source.isMelodic && !prev.source.isMelodic -> true
-                    !o.source.isMelodic && prev.source.isMelodic -> false
-                    else -> {
-                        val prevPrio = prev.strength * 0.58f + prev.confidence * 0.42f
-                        val curPrio = o.strength * 0.58f + o.confidence * 0.42f
-                        curPrio > prevPrio * 1.06f
+        // Jaga jarak minimum antar-note melodi utama tanpa merusak timestamp asli
+        val spacedLead = spaceOnsetsKeepingStrongest(leadBase, minSpacingForDiff)
+
+        // Batasi hanya bila kepadatan ekstrem melebihi batas manusia pada difficulty terkait
+        val maxAllowed = (durationSec * difficulty.maxNotesPerSec).toInt().coerceAtLeast(32)
+        val finalLead = if (spacedLead.size > maxAllowed) {
+            spacedLead.sortedByDescending { it.confidence * 0.50f + it.salience * 0.25f + it.strength * 0.25f }
+                .take(maxAllowed)
+                .sortedBy { it.timeMs }
+        } else {
+            spacedLead
+        }
+
+        // ---- PRIORITAS 2: Gunakan segmentasi aktivitas melodi (atau hitung ulang bila belum tersedia) ----
+        val activitySegments = if (analysis.activitySegments.isNotEmpty()) {
+            analysis.activitySegments
+        } else {
+            MelodyDetector.buildMelodyActivitySegments(
+                leadEvents = finalLead,
+                accompanimentEvents = rawAccStream,
+                frames = emptyList(),
+                contourHz = FloatArray(0),
+                durationMs = analysis.durationMs,
+            )
+        }
+
+        // ---- PRIORITAS 3: Ambil PENGIRING HANYA pada segmen MELODY_INACTIVE (nol tabrakan!) ----
+        val chosenFillerList = ArrayList<DetectedOnset>()
+        val inactiveSegments = activitySegments.filter { it.state == MelodyActivityState.MELODY_INACTIVE }
+
+        for (seg in inactiveSegments) {
+            val hasPrevLead = finalLead.any { it.timeMs <= seg.startMs }
+            val hasNextLead = finalLead.any { it.timeMs >= seg.endMs }
+            val prevLeadNote = finalLead.lastOrNull { it.timeMs <= seg.startMs }
+            val prevLeadEnd = prevLeadNote?.let { it.timeMs + max(0L, it.sustainMs) } ?: seg.startMs
+
+            val allowedStart = if (hasPrevLead) max(seg.startMs + FILLER_GUARD_AFTER_LEAD_MS, prevLeadEnd + 220L) else seg.startMs
+            val allowedEnd = if (hasNextLead) seg.endMs - FILLER_GUARD_BEFORE_LEAD_MS else seg.endMs
+            if (allowedEnd <= allowedStart) continue
+
+            val candidatesInGap = rawAccStream.filter { acc ->
+                acc.timeMs in allowedStart..allowedEnd &&
+                    !collidesWithAnyLead(acc.timeMs, finalLead, FILLER_GUARD_AFTER_LEAD_MS, FILLER_GUARD_BEFORE_LEAD_MS)
+            }
+            if (candidatesInGap.isEmpty()) continue
+
+            // Urutan prioritas pengisi: (1) Melodi sekunder -> (2) Drum/perkusi -> (3) Ritme lainnya
+            val secMel = candidatesInGap.filter {
+                it.instrument == LeadInstrument.SECONDARY_MELODY &&
+                    it.confidence >= max(0.28f, minConfidence)
+            }
+            val drums = candidatesInGap.filter {
+                (it.instrument == LeadInstrument.DRUMS || it.source == NoteSource.DRUM) &&
+                    if (finalLead.isEmpty()) {
+                        it.confidence >= 0.24f && max(it.strength, it.localProminence) >= minScore * 0.85f
+                    } else {
+                        it.confidence >= 0.40f && it.strength >= 0.36f
                     }
-                }
-                if (curBeatsPrev) {
-                    spacedOnsets[spacedOnsets.lastIndex] = o
-                }
+            }
+            val rhythm = candidatesInGap.filter {
+                it.instrument == LeadInstrument.RHYTHM_ACC &&
+                    it.confidence >= 0.34f &&
+                    max(it.strength, it.localProminence) >= minScore
+            }
+
+            val selectedRaw = when {
+                secMel.isNotEmpty() -> secMel
+                drums.isNotEmpty() -> drums
+                else -> rhythm
+            }
+            val spacedFiller = spaceOnsetsKeepingStrongest(selectedRaw, max(minSpacingForDiff, 130L))
+            val reasonText = seg.reason.ifBlank {
+                "Melodi utama tidak aktif → pengisi: ${selectedRaw.firstOrNull()?.instrument?.displayName ?: "Pengiring"}"
+            }
+            for (f in spacedFiller) {
+                chosenFillerList.add(f.copy(isFiller = true, switchReason = reasonText))
             }
         }
-        candidateOnsets = spacedOnsets
 
-        // Normalisasi pitch & spektral relatif terhadap melodi asli lagu
-        val rawPitchScores = FloatArray(candidateOnsets.size) { i -> computeUniversalPitchScore(candidateOnsets[i]) }
-        val sortedPitch = rawPitchScores.clone().also { it.sort() }
-        val pMin = sortedPitch.firstOrNull() ?: 0f
-        val pMax = sortedPitch.lastOrNull() ?: 1f
-        val pSpan = (pMax - pMin).coerceAtLeast(0.08f)
+        // Gabung jalur utama + pengisi non-bentrok berdasarkan timestamp asli
+        val combinedEvents = (finalLead + chosenFillerList).sortedBy { it.timeMs }
 
-        val notes = ArrayList<Note>(candidateOnsets.size + 24)
-        val laneCounts = IntArray(laneCountActive)
-        val lastSeenIndex = IntArray(laneCountActive) { -10 }
-        val recentLanes = ArrayDeque<Int>(16)
+        // Hitung rentang pitch MIDI MURNI dari jalur MELODI UTAMA (tidak dicampur bass/drum!)
+        val leadMidis = finalLead
+            .filter { it.pitchHz > 20f && it.pitchConfidence >= 0.14f }
+            .map { MelodyDetector.hzToMidi(it.pitchHz) }
+            .sorted()
 
+        val (refLowMidi, refSpanMidi) = if (leadMidis.size >= 2) {
+            val pLow = percentileValue(leadMidis, 0.03f)
+            val pHigh = percentileValue(leadMidis, 0.97f)
+            val rawSpan = (pHigh - pLow)
+            if (rawSpan < MIN_MIDI_SPAN) {
+                val center = (pLow + pHigh) * 0.5f
+                (center - MIN_MIDI_SPAN * 0.5f) to MIN_MIDI_SPAN
+            } else {
+                pLow to rawSpan
+            }
+        } else if (leadMidis.size == 1) {
+            (leadMidis[0] - 6f) to 12f
+        } else {
+            48f to 24f // default C3..C5 bila hanya drum
+        }
+
+        // Susun Note akhir secara MURNI (tanpa penyeimbang warna, tanpa chord palsu!)
+        val notes = ArrayList<Note>(combinedEvents.size)
         var nextId = 1L
-        var lastTimeMs = -10_000L
-        var lastLane = laneCountActive / 2
-        var sameLaneStreak = 0
-        var lastPitchNorm = 0.5f
-        var melodicDir = 1
-        var noteSequenceIdx = 0
 
-        for ((index, onset) in candidateOnsets.withIndex()) {
+        for ((idx, onset) in combinedEvents.withIndex()) {
             val eventTime = onset.timeMs.coerceAtLeast(0L)
-
-            val rawPitch = rawPitchScores[index]
-            val rankNorm = empiricalPercentile(sortedPitch, rawPitch)
-            val minMaxNorm = ((rawPitch - pMin) / pSpan).coerceIn(0f, 1f)
-            val blendedPitch = if (onset.source.isMelodic && onset.pitchConfidence >= 0.16f && onset.pitchHz > 0f) {
-                (minMaxNorm * 0.62f + rankNorm * 0.38f).coerceIn(0f, 0.9999f)
-            } else {
-                (rankNorm * 0.78f + minMaxNorm * 0.22f).coerceIn(0f, 0.9999f)
-            }
-
-            val pitchLane = if (onset.source == NoteSource.DRUM) {
+            val chosenLane = if (onset.source == NoteSource.DRUM) {
                 mapDrumToLane(onset, maxLane)
+            } else if (onset.pitchHz > 20f && onset.pitchConfidence >= 0.12f) {
+                mapPitchMidiToLane(
+                    midi = MelodyDetector.hzToMidi(onset.pitchHz),
+                    refLowMidi = refLowMidi,
+                    refSpanMidi = refSpanMidi,
+                    laneCount = laneCountActive,
+                )
             } else {
-                (blendedPitch * laneCountActive).toInt().coerceIn(0, maxLane)
+                // Fallback spektral deterministik bila pitchHz benar-benar tidak terdeteksi
+                (onset.centroidNorm.coerceIn(0f, 0.9999f) * laneCountActive).toInt().coerceIn(0, maxLane)
             }
 
-            val deltaPitch = blendedPitch - lastPitchNorm
-            if (abs(deltaPitch) > 0.045f) {
-                melodicDir = if (deltaPitch > 0f) 1 else -1
-            }
-
-            val chosenLane = chooseBalancedMusicalLane(
-                pitchLane = pitchLane,
-                lastLane = lastLane,
-                sameLaneStreak = sameLaneStreak,
-                melodicDir = melodicDir,
-                onset = onset,
-                deltaTimeMs = eventTime - lastTimeMs,
-                noteIdx = noteSequenceIdx,
-                laneCount = laneCountActive,
-                laneCounts = laneCounts,
-                lastSeenIndex = lastSeenIndex,
-                recentLanes = recentLanes,
-            )
-
-            // Sustain/hold note untuk SEMUA instrumen melodi dengan durasi dering harmonik nyata
-            val nextEventTime = candidateOnsets.getOrNull(index + 1)?.timeMs ?: (analysis.durationMs - 150L)
+            // Sustain/hold note hanya dari durasi dering harmonik nyata nada melodi
+            val nextEventTime = combinedEvents.getOrNull(idx + 1)?.timeMs ?: (analysis.durationMs - 150L)
             val availableGap = (nextEventTime - eventTime - 70L).coerceAtLeast(0L)
-            val sustainMs = if (onset.source.isMelodic && onset.sustainMs >= 280L && availableGap >= 230L) {
+            val sustainMs = if (onset.source.isMelodic && !onset.isFiller && onset.sustainMs >= 280L && availableGap >= 230L) {
                 val minHold = if (difficulty == Difficulty.EASY) 360L else 260L
                 val rawHold = onset.sustainMs.coerceAtMost(availableGap).coerceAtMost(2200L)
                 if (rawHold >= minHold) rawHold else 0L
@@ -259,7 +336,22 @@ class NoteGenerator {
                 0L
             }
 
-            val normalizedSource = if (onset.source == NoteSource.GUITAR) NoteSource.MELODY else onset.source
+            val noteSource = when {
+                onset.source == NoteSource.DRUM -> NoteSource.DRUM
+                onset.isFiller -> NoteSource.SECONDARY
+                else -> NoteSource.MELODY
+            }
+            val actState = if (onset.isFiller) MelodyActivityState.MELODY_INACTIVE else MelodyActivityState.MELODY_ACTIVE
+            val inst = if (onset.instrument != LeadInstrument.NONE) {
+                onset.instrument
+            } else if (noteSource == NoteSource.DRUM) {
+                LeadInstrument.DRUMS
+            } else if (onset.isFiller) {
+                LeadInstrument.SECONDARY_MELODY
+            } else {
+                LeadInstrument.GUITAR_LEAD
+            }
+
             notes.add(
                 Note(
                     id = nextId++,
@@ -267,52 +359,17 @@ class NoteGenerator {
                     lane = chosenLane,
                     durationMs = sustainMs,
                     energy = onset.strength,
-                    source = normalizedSource,
+                    source = noteSource,
                     pitchHz = if (onset.source.isMelodic) onset.pitchHz else 0f,
                     confidence = onset.confidence,
+                    instrument = inst,
+                    isFiller = onset.isFiller,
+                    activityState = actState,
+                    switchReason = onset.switchReason.ifBlank {
+                        if (onset.isFiller) "Pengisi saat melodi utama berhenti" else "Prioritas melodi utama: ${inst.displayName}"
+                    },
                 )
             )
-            recordLane(chosenLane, noteSequenceIdx, laneCounts, lastSeenIndex, recentLanes)
-            sameLaneStreak = if (chosenLane == lastLane) sameLaneStreak + 1 else 1
-            noteSequenceIdx++
-
-            // Chord 2-note (termasuk sustained HOLD chord!) bila multi-pitch harmonik terkonfirmasi sebagai chord nyata
-            val allowChord = onset.source.isMelodic && !onset.isLegatoTransition && maxLane >= 2 &&
-                onset.isChordLike && onset.confidence >= 0.42f && when (difficulty) {
-                    Difficulty.EASY -> false
-                    Difficulty.NORMAL -> (sustainMs >= 260L && onset.strength >= 0.66f) || (onset.strength >= 0.74f && index % 3 == 0)
-                    Difficulty.HARD -> onset.strength >= 0.58f
-                    Difficulty.EXPERT -> onset.strength >= 0.52f
-                }
-            if (allowChord) {
-                val partnerLane = chooseChordPartnerLane(
-                    primaryLane = chosenLane,
-                    laneCount = laneCountActive,
-                    laneCounts = laneCounts,
-                    recentLanes = recentLanes,
-                    noteIdx = noteSequenceIdx,
-                )
-                if (partnerLane != chosenLane) {
-                    notes.add(
-                        Note(
-                            id = nextId++,
-                            timeMs = eventTime,
-                            lane = partnerLane,
-                            durationMs = sustainMs,
-                            energy = onset.strength * 0.9f,
-                            source = NoteSource.SECONDARY,
-                            pitchHz = onset.pitchHz,
-                            confidence = (onset.confidence * 0.92f).coerceIn(0f, 1f),
-                        )
-                    )
-                    recordLane(partnerLane, noteSequenceIdx, laneCounts, lastSeenIndex, recentLanes)
-                    noteSequenceIdx++
-                }
-            }
-
-            lastTimeMs = eventTime
-            lastLane = chosenLane
-            lastPitchNorm = blendedPitch
         }
 
         val sortedNotes = notes.sortedWith(compareBy<Note> { it.timeMs }.thenBy { it.lane })
@@ -333,161 +390,66 @@ class NoteGenerator {
         return chart
     }
 
-    private fun computeUniversalPitchScore(onset: DetectedOnset): Float {
-        if (onset.source.isMelodic && onset.pitchConfidence >= 0.14f && onset.pitchHz > 0f) {
-            val midi = 69.0 + 12.0 * (ln(onset.pitchHz / 440.0) / ln(2.0))
-            // Rentang universal: D2 (~38, bass melodis/cello) hingga E7 (~100, flute/biola)
-            return ((midi - 38.0) / 62.0).toFloat().coerceIn(0f, 1f)
-        }
-        return (onset.centroidNorm * 0.56f + onset.highRatio * 0.32f - onset.bassRatio * 0.34f + 0.34f)
-            .coerceIn(0f, 1f)
+    private fun mapPitchMidiToLane(
+        midi: Float,
+        refLowMidi: Float,
+        refSpanMidi: Float,
+        laneCount: Int,
+    ): Int {
+        val norm = ((midi - refLowMidi) / refSpanMidi.coerceAtLeast(1f)).coerceIn(0f, 0.9999f)
+        return (norm * laneCount).toInt().coerceIn(0, laneCount - 1)
     }
 
     private fun mapDrumToLane(onset: DetectedOnset, maxLane: Int): Int {
         val ratio = when {
-            onset.bassRatio >= 0.45f -> 0.10f
-            onset.highRatio >= 0.45f -> 0.90f
-            else -> (0.35f + onset.centroidNorm * 0.35f)
+            onset.bassRatio >= 0.45f -> 0.08f   // kick / tom rendah -> kiri
+            onset.highRatio >= 0.45f -> 0.92f   // hi-hat / cymbal -> kanan
+            else -> 0.50f                       // snare / mid-percussion -> tengah
         }
         return (ratio * (maxLane + 1)).toInt().coerceIn(0, maxLane)
     }
 
-    private fun empiricalPercentile(sorted: FloatArray, value: Float): Float {
-        if (sorted.size <= 1) return 0.5f
-        var lo = 0
-        var hi = sorted.size
-        while (lo < hi) {
-            val mid = (lo + hi) ushr 1
-            if (sorted[mid] < value) lo = mid + 1 else hi = mid
-        }
-        return (lo.toFloat() / (sorted.size - 1).coerceAtLeast(1)).coerceIn(0f, 0.9999f)
-    }
-
-    private fun chooseBalancedMusicalLane(
-        pitchLane: Int,
-        lastLane: Int,
-        sameLaneStreak: Int,
-        melodicDir: Int,
-        onset: DetectedOnset,
-        deltaTimeMs: Long,
-        noteIdx: Int,
-        laneCount: Int,
-        laneCounts: IntArray,
-        lastSeenIndex: IntArray,
-        recentLanes: ArrayDeque<Int>,
-    ): Int {
-        val totalSoFar = noteIdx.coerceAtLeast(1)
-        val expectedShare = 1f / laneCount
-        val windowSize = recentLanes.size.coerceAtLeast(1)
-
-        var bestLane = pitchLane
-        var bestScore = Float.NEGATIVE_INFINITY
-
-        for (candidate in 0 until laneCount) {
-            val distFromPitch = abs(candidate - pitchLane)
-            // Prioritaskan kontur pitch melodi asli agar naik-turun nada terasa alami!
-            // Untuk drum non-melodik, bobot pitch lebih lentur agar kick tidak menumpuk di Lane 0.
-            val pitchWeight = when {
-                onset.source == NoteSource.DRUM -> 0.28f
-                onset.pitchConfidence >= 0.18f && onset.pitchHz > 0f -> 1.15f
-                else -> 0.62f
-            }
-            var score = 1.6f - distFromPitch * pitchWeight
-
-            // Bila nada melodi benar-benar sama diulang 1-2x, tetap izinkan jalur sama agar autentik;
-            // hanya cegah pengulangan jalur monoton >=3 kali bila pitch kurang yakin.
-            if (candidate == lastLane) {
-                score -= when {
-                    onset.source == NoteSource.DRUM -> if (sameLaneStreak >= 2) 1.95f else 0.72f
-                    onset.source.isMelodic && onset.pitchConfidence >= 0.22f && candidate == pitchLane && sameLaneStreak < 3 -> 0.0f
-                    sameLaneStreak >= 3 -> 1.45f
-                    sameLaneStreak >= 2 -> 0.75f
-                    deltaTimeMs < 200L && onset.pitchConfidence < 0.22f -> 0.60f
-                    else -> 0.10f
+    private fun spaceOnsetsKeepingStrongest(
+        onsets: List<DetectedOnset>,
+        minSpacingMs: Long,
+    ): List<DetectedOnset> {
+        val out = ArrayList<DetectedOnset>(onsets.size)
+        for (o in onsets.sortedBy { it.timeMs }) {
+            val prev = out.lastOrNull()
+            if (prev == null || (o.timeMs - prev.timeMs) >= minSpacingMs) {
+                out.add(o)
+            } else {
+                val prevPrio = prev.strength * 0.55f + prev.confidence * 0.45f
+                val curPrio = o.strength * 0.55f + o.confidence * 0.45f
+                if (curPrio > prevPrio * 1.06f) {
+                    out[out.lastIndex] = o
                 }
             }
-
-            // Melodi mengikuti kontur pitch asli (penyeimbang sangat ringan).
-            // Drum non-melodik tetap disebar seimbang agar kick tidak menumpuk di Lane 0!
-            val balanceScale = when {
-                onset.source == NoteSource.DRUM -> 2.8f
-                onset.pitchConfidence >= 0.20f -> 0.48f
-                else -> 1.0f
-            }
-            val globalShare = laneCounts[candidate].toFloat() / totalSoFar
-            score += (expectedShare - globalShare) * (0.65f * balanceScale)
-
-            var localCount = 0
-            for (r in recentLanes) if (r == candidate) localCount++
-            val localShare = localCount.toFloat() / windowSize
-            if (recentLanes.size >= laneCount) {
-                score += (expectedShare - localShare) * (0.50f * balanceScale)
-            }
-
-            val age = noteIdx - lastSeenIndex[candidate]
-            if (age >= laneCount * 3) {
-                score += ((age - (laneCount * 3)) * 0.06f).coerceAtMost(0.35f) * balanceScale
-            }
-
-            val handJump = abs(candidate - lastLane)
-            if (deltaTimeMs < 180L && handJump > 2) {
-                score -= (handJump - 2) * 0.42f
-            } else if (handJump == 1 && (candidate - lastLane) == melodicDir) {
-                score += 0.28f
-            }
-
-            if (score > bestScore) {
-                bestScore = score
-                bestLane = candidate
-            }
         }
-        return bestLane
+        return out
     }
 
-    private fun chooseChordPartnerLane(
-        primaryLane: Int,
-        laneCount: Int,
-        laneCounts: IntArray,
-        recentLanes: ArrayDeque<Int>,
-        noteIdx: Int,
-    ): Int {
-        val preferredOffsets = if (noteIdx % 2 == 0) intArrayOf(2, -2, 3, -3, 1, -1) else intArrayOf(-2, 2, -3, 3, -1, 1)
-        var bestPartner = primaryLane
-        var bestScore = Float.NEGATIVE_INFINITY
-        val total = noteIdx.coerceAtLeast(1)
-
-        for (off in preferredOffsets) {
-            val c = primaryLane + off
-            if (c !in 0 until laneCount || c == primaryLane) continue
-            val globalShare = laneCounts[c].toFloat() / total
-            var localCount = 0
-            for (r in recentLanes) if (r == c) localCount++
-            val intervalBonus = when (abs(off)) {
-                2 -> 0.35f
-                3 -> 0.22f
-                else -> 0.10f
-            }
-            val score = intervalBonus - globalShare * 2.2f - localCount * 0.16f
-            if (score > bestScore) {
-                bestScore = score
-                bestPartner = c
-            }
+    private fun collidesWithAnyLead(
+        timeMs: Long,
+        leadEvents: List<DetectedOnset>,
+        afterLeadGuardMs: Long,
+        beforeLeadGuardMs: Long,
+    ): Boolean {
+        for (lead in leadEvents) {
+            val start = lead.timeMs - beforeLeadGuardMs
+            val end = lead.timeMs + max(afterLeadGuardMs, lead.sustainMs + 200L)
+            if (timeMs in start..end) return true
         }
-        return bestPartner
+        return false
     }
 
-    private fun recordLane(
-        lane: Int,
-        noteIdx: Int,
-        laneCounts: IntArray,
-        lastSeenIndex: IntArray,
-        recentLanes: ArrayDeque<Int>,
-    ) {
-        laneCounts[lane]++
-        lastSeenIndex[lane] = noteIdx
-        recentLanes.addLast(lane)
-        if (recentLanes.size > 14) {
-            recentLanes.removeFirst()
-        }
+    private fun percentileValue(sorted: List<Float>, fraction: Float): Float {
+        if (sorted.isEmpty()) return 60f
+        if (sorted.size == 1) return sorted[0]
+        val pos = (fraction.coerceIn(0f, 1f) * (sorted.size - 1))
+        val lo = pos.toInt().coerceIn(0, sorted.lastIndex)
+        val hi = (lo + 1).coerceIn(0, sorted.lastIndex)
+        val frac = pos - lo
+        return sorted[lo] * (1f - frac) + sorted[hi] * frac
     }
 }
