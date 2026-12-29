@@ -1155,10 +1155,13 @@ class BeatAnalyzer {
             val peakPitchConf = max(f.pitchConfidence, max(bodyFrame.pitchConfidence, sustainFrame.pitchConfidence))
             val localEnergyOk = peakMelEnergy >= max(sectionMelMean * 0.34f, 0.04f)
 
-            val hasNewSemitonePluck = f.salienceFlux >= 0.24f && peakPitchConf >= 0.32f &&
-                bodyTonality >= 0.44f && peakMelEnergy >= preMelAvg * 0.90f
-            val kickDominant = f.drumFlux > f.melodyFlux * 1.15f && peakMelEnergy < preMelAvg * 1.15f && !hasNewSemitonePluck
-            val melRising = !kickDominant && (
+            val hasNewSemitonePluck = f.salienceFlux >= 0.24f && peakPitchConf >= 0.36f &&
+                bodyTonality >= 0.46f && peakMelEnergy >= preMelAvg * 0.90f &&
+                f.spectralFlatness < 0.62f
+            val onsetIsPercussiveNoise = (hpss[i].percussiveRatio >= hScore + 0.12f && peakPitchConf < 0.56f) ||
+                (f.spectralFlatness >= 0.58f && hpss[i].percussiveRatio > hScore + 0.06f && f.pitchConfidence < 0.52f)
+            val kickDominant = f.drumFlux > f.melodyFlux * 1.10f && peakMelEnergy < preMelAvg * 1.20f && !hasNewSemitonePluck
+            val melRising = !kickDominant && !onsetIsPercussiveNoise && (
                 peakMelEnergy >= preMelEnergy * 1.15f ||
                     (f.salienceFlux >= 0.32f && peakMelEnergy >= preMelAvg * 0.90f) ||
                     hasNewSemitonePluck
@@ -1170,38 +1173,45 @@ class BeatAnalyzer {
 
             val subMax = max(f.subBassEnergy, bodyFrame.subBassEnergy)
             val bestMelPitchNow = max(bodyFrame.primaryPitchHz, sustainFrame.primaryPitchHz)
-            val strongTonalAnchor = peakPitchConf >= 0.34f && hpss[i].tonalStability >= 0.32f &&
-                bestMelPitchNow >= 165f &&
-                melRising && f.melodyFlux >= f.drumFlux * 0.28f &&
-                peakMelEnergy >= subMax * 0.22f
-            val isMelodicBass = bestMelPitchNow in 72f..195f &&
-                peakPitchConf >= 0.52f && bodyTonality >= 0.62f && hpss[i].tonalStability >= 0.45f &&
-                lowMidRising && !kickDominant &&
-                hpss[i].percussiveRatio < 0.42f &&
-                bodyFrame.melodyBandEnergy < bodyFrame.lowMidEnergy * 1.85f
-            val notPureKick = (peakMelEnergy >= subMax * 0.64f && melRising) || strongTonalAnchor || isMelodicBass
-            val notPureNoise = (hScore >= 0.30f || bodyTonality >= 0.44f || peakPitchConf >= 0.34f) &&
-                (max(bodyFrame.melodyBandEnergy, sustainFrame.melodyBandEnergy) >= bodyFrame.highAirEnergy * 0.44f || peakPitchConf >= 0.42f)
-            val isMelodicAttack = (f.melodyFlux >= f.drumFlux * 0.38f && melRising) ||
-                (hScore >= 0.44f && f.salienceFlux >= 0.28f && !kickDominant) ||
-                strongTonalAnchor ||
-                isMelodicBass
-
             val candPitchNow = contourHz[min(n - 1, i + 1)].takeIf { it > 0f } ?: bodyFrame.primaryPitchHz
             val gapSincePrevLead = f.timeMs - lastMelodyMs
             val insidePrevHoldWindow = gapSincePrevLead <= max(900L, lastMelodySustainMs + 180L)
             val midiDiffFromPrev = if (lastMelodyPitchHz > 0f && candPitchNow > 0f) {
                 abs(MelodyDetector.hzToMidi(candPitchNow) - MelodyDetector.hzToMidi(lastMelodyPitchHz))
             } else 99f
+            val isRealNewPitchJump = midiDiffFromPrev >= 1.2f && peakPitchConf >= 0.44f && hpss[i].tonalStability >= 0.36f
+
+            val strongTonalAnchor = peakPitchConf >= 0.36f && hpss[i].tonalStability >= 0.34f &&
+                bestMelPitchNow >= 165f &&
+                melRising &&
+                (f.melodyFlux >= f.drumFlux * 0.48f || isRealNewPitchJump) &&
+                peakMelEnergy >= subMax * 0.24f
+            val isMelodicBass = bestMelPitchNow in 72f..195f &&
+                peakPitchConf >= 0.50f && bodyTonality >= 0.60f && hpss[i].tonalStability >= 0.44f &&
+                lowMidRising && !kickDominant && !onsetIsPercussiveNoise &&
+                hpss[i].percussiveRatio < 0.44f &&
+                bodyFrame.melodyBandEnergy < bodyFrame.lowMidEnergy * 1.85f
+            val notPureKick = (peakMelEnergy >= subMax * 0.68f && melRising) || strongTonalAnchor || isMelodicBass
+            val notPureNoise = !onsetIsPercussiveNoise &&
+                (hScore >= 0.32f || (bodyTonality >= 0.48f && peakPitchConf >= 0.38f)) &&
+                (max(bodyFrame.melodyBandEnergy, sustainFrame.melodyBandEnergy) >= bodyFrame.highAirEnergy * 0.44f || peakPitchConf >= 0.44f)
+            val isMelodicAttack = (f.melodyFlux >= f.drumFlux * 0.68f && melRising) ||
+                (hScore >= 0.44f && f.salienceFlux >= 0.28f && !kickDominant && !onsetIsPercussiveNoise) ||
+                strongTonalAnchor ||
+                isMelodicBass
+
             val samePitchVibratoRipple = gapSincePrevLead >= 110L &&
                 ((insidePrevHoldWindow && midiDiffFromPrev <= 1.25f && peakMelEnergy < preMelAvg * 1.30f && f.salienceFlux < 0.34f) ||
                     (gapSincePrevLead <= 620L && midiDiffFromPrev <= 0.65f && peakMelEnergy < preMelAvg * 1.18f && f.salienceFlux < 0.25f))
-            // Suppress spurious re-triggers on the exact same pitch caused by kick/snare/bass bleed over a sustaining note.
-            // A genuine repeated pluck has strong tonal melodyFlux relative to drumFlux AND fresh salience rise.
-            val samePitchDrumBleed = gapSincePrevLead in 110L..430L &&
+            // Suppress spurious re-triggers on the exact same pitch caused by loud snare/kick/bass hits over a sustaining note.
+            // Note: DO NOT cap by peakMelEnergy because loud snares exceed 1.55x preMelAvg!
+            val samePitchDrumBleed = gapSincePrevLead in 110L..540L &&
                 midiDiffFromPrev <= 0.90f &&
-                (f.drumFlux > f.melodyFlux * 0.45f || f.salienceFlux < 0.30f) &&
-                peakMelEnergy < preMelAvg * 1.55f
+                (f.drumFlux > f.melodyFlux * 0.42f ||
+                    hpss[i].percussiveRatio >= hScore ||
+                    (gapSincePrevLead <= 340L && midiDiffFromPrev <= 0.45f && hpss[i].percussiveRatio >= 0.36f) ||
+                    f.spectralFlatness >= 0.48f ||
+                    (f.salienceFlux < 0.30f && peakMelEnergy < preMelAvg * 1.55f))
 
             if (mAct >= mThresh && localEnergyOk && notNoteOffClick && notPureKick && notPureNoise && isMelodicAttack && !samePitchVibratoRipple && !samePitchDrumBleed) {
                 val globalStrength = (mAct / mP98).coerceIn(0f, 1f)
@@ -1245,7 +1255,13 @@ class BeatAnalyzer {
                     bestMidiDiff <= 0.85f &&
                     sustainMs < 180L &&
                     (drumOrBassSpiked || f.salienceFlux < 0.34f)
-                if (isSustainTailEcho) continue
+                // Catch a snare/kick hit right after a real guitar/piano note on the EXACT same resolved pitch
+                // (even when the previous note's sustainMs dropped to 0 due to drum activity).
+                val isSamePitchPercEcho = gapSincePrevLead in 110L..360L &&
+                    bestMidiDiff <= 0.55f &&
+                    hpss[i].percussiveRatio >= 0.36f &&
+                    conf < 0.65f
+                if (isSustainTailEcho || isSamePitchPercEcho) continue
 
                 val inst = MelodyDetector.classifyInstrument(
                     frames = frames,
@@ -1434,12 +1450,33 @@ class BeatAnalyzer {
         }
 
         rawLeadEvents.sortBy { it.timeMs }
-        // Prune isolated single-kick low-frequency (<130Hz) spikes that have no sustain or melodic neighbors
-        val filteredLeadEvents = rawLeadEvents.filterIndexed { idx, ev ->
-            val isIsolatedLowSpike = ev.pitchHz in 1f..130f && ev.sustainMs == 0L &&
-                ev.instrument == LeadInstrument.MELODIC_BASS &&
-                rawLeadEvents.none { other -> other !== ev && abs(other.timeMs - ev.timeMs) <= 1600L }
-            !isIsolatedLowSpike
+        // 1) Prune percussive snare/hi-hat/tom leaks (drumScore clearly exceeds harmonicRatio & high spectral flatness)
+        // 2) Prune isolated single-kick low-frequency (<160Hz) spikes with no melodic neighbors
+        // 3) When an upper lead melody clearly exists (median >= 260Hz), drop weak percussive low-register pad/kick thumps!
+        val nonPercLead = rawLeadEvents.filter { ev ->
+            val isPercussiveLeak = ev.drumScore >= ev.harmonicRatio + 0.08f &&
+                (ev.spectralFlatness >= 0.44f || (ev.sustainMs == 0L && ev.pitchConfidence < 0.56f))
+            !isPercussiveLeak
+        }
+        val strongUpperLead = nonPercLead.filter { it.pitchHz >= 260f && it.confidence >= 0.45f }
+        val hasUpperLead = strongUpperLead.size >= 4
+        val upperMedianHz = if (hasUpperLead) {
+            val s = strongUpperLead.map { it.pitchHz }.sorted()
+            s[s.size / 2]
+        } else 0f
+        val filteredLeadEvents = nonPercLead.filter { ev ->
+            val isIsolatedLowSpike = ev.pitchHz in 1f..170f &&
+                ev.sustainMs == 0L &&
+                ev.drumScore >= ev.harmonicRatio * 0.72f &&
+                nonPercLead.count { other ->
+                    other !== ev && other.pitchHz in 72f..200f &&
+                        other.harmonicRatio >= other.drumScore &&
+                        abs(other.timeMs - ev.timeMs) <= 1800L
+                } < 2
+            val isLowPadDrumThump = hasUpperLead &&
+                ev.pitchHz in 1f..255f &&
+                (ev.drumScore >= ev.harmonicRatio - 0.02f || ev.confidence < 0.52f || ev.pitchHz < upperMedianHz * 0.44f)
+            !isIsolatedLowSpike && !isLowPadDrumThump
         }
         val smoothedLeadEvents = MelodyDetector.smoothPhraseInstruments(filteredLeadEvents)
 

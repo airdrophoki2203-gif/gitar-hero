@@ -484,9 +484,28 @@ object MelodyDetector {
             prevHarmSum = harmSum * 0.72f + prevHarmSum * 0.28f
 
             val rawAttack = f.melodyFlux * 0.56f + f.salienceFlux * 0.92f + harmonicRise * 0.12f
+            val baseMelChar = (
+                hRatioRaw * 0.28f +
+                    tonality * 0.22f +
+                    f.tonalPeakRatio * 0.14f +
+                    max(f.pitchConfidence, avgRingConf) * 0.26f +
+                    (melodyVsSub * melodyVsAir) * 0.10f
+                ).coerceIn(0f, 1f)
+            val prelimDrumChar = (
+                pRatioRaw * 0.35f +
+                    f.spectralFlatness * 0.30f +
+                    (1f - melodyVsSub) * 0.23f +
+                    (1f - f.pitchConfidence) * 0.12f
+                ).coerceIn(0f, 1f)
+            val percPenalty = when {
+                prelimDrumChar > baseMelChar + 0.14f && max(f.pitchConfidence, avgRingConf) < 0.60f -> 0.25f
+                f.spectralFlatness > 0.60f && f.pitchConfidence < 0.48f -> 0.30f
+                else -> 1.0f
+            }
             val melodyAct = rawAttack *
                 (0.40f + melodyChar * 0.92f) *
-                (0.68f + ringPersistence * 0.32f)
+                (0.68f + ringPersistence * 0.32f) *
+                percPenalty
 
             val drumChar = (
                 pRatioRaw * 0.35f +
