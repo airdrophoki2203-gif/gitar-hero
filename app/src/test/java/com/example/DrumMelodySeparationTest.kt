@@ -197,4 +197,83 @@ class DrumMelodySeparationTest {
         val percussiveLeaks = res.leadMelodyOnsets.filter { it.drumScore >= it.harmonicRatio || it.spectralFlatness >= 0.44f }
         assertTrue("Snare/hi-hat/kick noise must NOT leak into lead stream! Found ${percussiveLeaks.size}", percussiveLeaks.isEmpty())
     }
+
+    @Test
+    fun distortedCompressedRockMp3_leadMelodyMustDominateOverDrums() {
+        val durationSec = 10.5
+        val pcm = FloatArray((durationSec * sr).toInt())
+
+        // Continuous bass + rhythm chord bed (realistic dense rock arrangement)
+        addChordPad(pcm, 0.2, listOf(82.41, 164.81, 196.00, 246.94), 4.6, amp = 0.28)
+        addChordPad(pcm, 4.8, listOf(98.00, 146.83, 196.00, 246.94), 5.2, amp = 0.28)
+
+        // Distorted lead guitar with slapback reverb tail (12 clear melody notes, with a 1.35s rest between bars)
+        val guitarTimes = listOf(
+            0.55 to 392.00, // G4
+            1.05 to 440.00, // A4
+            1.55 to 493.88, // B4
+            2.05 to 587.33, // D5
+            2.55 to 659.25, // E5
+            3.10 to 587.33, // D5
+            // 1.4s phrase rest (drums keep pounding - must NOT flood with drums!)
+            4.55 to 493.88, // B4
+            5.05 to 587.33, // D5
+            5.55 to 659.25, // E5
+            6.05 to 783.99, // G5
+            6.60 to 659.25, // E5
+            7.20 to 587.33, // D5
+        )
+        guitarTimes.forEach { (t, f) ->
+            // Main distorted guitar pick
+            addGuitar(pcm, t, f, 0.44, amp = 0.62)
+            // Subtle slapback reverb tail
+            addGuitar(pcm, t + 0.14, f, 0.30, amp = 0.18)
+        }
+
+        // Loud steady rock drums (kick, loud snare, constant 8th-note hi-hats raising flatness)
+        var t = 0.25
+        while (t < 8.4) {
+            addRealisticKick(pcm, t, amp = 0.90)
+            addRealisticSnare(pcm, t + 0.50, amp = 0.88)
+            addHiHat(pcm, t, amp = 0.42)
+            addHiHat(pcm, t + 0.25, amp = 0.45)
+            addHiHat(pcm, t + 0.50, amp = 0.42)
+            addHiHat(pcm, t + 0.75, amp = 0.45)
+            t += 1.0
+        }
+
+        // Loudness-war master bus soft clipping (simulates compressed MP3 mix)
+        for (i in pcm.indices) {
+            pcm[i] = tanh(pcm[i] * 1.45).toFloat().coerceIn(-1f, 1f)
+        }
+
+        val res = analyzer.analyzeMonoSamples(pcm, sr)
+        val chart = generator.generateChart("distorted_rock_mp3", Difficulty.HARD, res)
+
+        val melodyNotes = chart.notes.filter { !it.isFiller && it.instrument != LeadInstrument.DRUMS }
+        val drumNotes = chart.notes.filter { it.instrument == LeadInstrument.DRUMS }
+        val drumsDuringMelodySection = drumNotes.filter { it.timeMs <= 8000L }
+        val totalNotes = chart.notes.size.coerceAtLeast(1)
+        val melodyPct = melodyNotes.size * 100f / totalNotes
+        val drumPct = drumNotes.size * 100f / totalNotes
+
+        var matchedGuitar = 0
+        guitarTimes.forEach { (gt, _) ->
+            if (melodyNotes.any { abs(it.timeMs / 1000.0 - gt) <= 0.13 }) matchedGuitar++
+        }
+
+        println("=== Distorted Compressed Rock MP3 Stress Test ===")
+        println("Chart total=${chart.notes.size}, melody=${melodyNotes.size} (${"%.1f".format(melodyPct)}%), drums=${drumNotes.size} (${"%.1f".format(drumPct)}%), drumsDuringMelody=${drumsDuringMelodySection.size}")
+        println("Matched guitar: $matchedGuitar/${guitarTimes.size}")
+        println("Lead stream=${res.leadMelodyOnsets.size}, Acc stream=${res.accompanimentOnsets.size}")
+        chart.notes.forEach { n ->
+            println("  NOTE t=${n.timeMs}ms dur=${n.durationMs}ms lane=${n.lane} filler=${n.isFiller} inst=${n.instrument.shortLabel} pitch=${"%.0f".format(n.pitchHz)}Hz conf=${"%.2f".format(n.confidence)}")
+        }
+
+        assertTrue("Expected at least 9/12 distorted guitar notes detected, got $matchedGuitar", matchedGuitar >= 9)
+        assertTrue("ZERO drums should interrupt the active guitar melody or short 1.4s rest! Found ${drumsDuringMelodySection.size}", drumsDuringMelodySection.isEmpty())
+        assertTrue("Lead melody MUST dominate (>=75%) over drums in rock MP3! Got melody=${"%.1f".format(melodyPct)}%, drums=${"%.1f".format(drumPct)}%", melodyPct >= 75f)
+        assertTrue("Drums must NOT dominate (<=25%) in rock MP3! Got drums=${"%.1f".format(drumPct)}%", drumPct <= 25f)
+    }
 }
+

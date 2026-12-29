@@ -172,7 +172,7 @@ class NoteGenerator {
         val filteredLead = ArrayList<DetectedOnset>(rawLeadStream.size)
         for (onset in rawLeadStream) {
             val effectiveEnergy = max(onset.strength, onset.localProminence * 0.88f)
-            val confOk = onset.confidence >= minConfidence || (onset.pitchConfidence >= 0.45f && onset.pitchHz > 20f)
+            val confOk = onset.confidence >= minConfidence || (onset.pitchConfidence >= 0.40f && onset.pitchHz > 20f)
             val energyOk = if (onset.isLegatoTransition) effectiveEnergy >= minScore * 0.76f else effectiveEnergy >= minScore
             if (confOk && energyOk) {
                 filteredLead.add(onset)
@@ -241,6 +241,13 @@ class NoteGenerator {
             val allowedEnd = if (hasNextLead) seg.endMs - FILLER_GUARD_BEFORE_LEAD_MS else seg.endMs
             if (allowedEnd <= allowedStart) continue
 
+            val segDurMs = seg.endMs - seg.startMs
+            val allowedDurMs = allowedEnd - allowedStart
+            val isMelodicSong = finalLead.isNotEmpty()
+            val isLongNonMelodicBreak = !isMelodicSong || (segDurMs >= 2200L && allowedDurMs >= 1200L)
+            val isSecondaryBreak = !isMelodicSong || (segDurMs >= 1200L && allowedDurMs >= 600L)
+            if (!isSecondaryBreak) continue
+
             val candidatesInGap = rawAccStream.filter { acc ->
                 acc.timeMs in allowedStart..allowedEnd &&
                     !collidesWithAnyLead(acc.timeMs, finalLead, FILLER_GUARD_AFTER_LEAD_MS, FILLER_GUARD_BEFORE_LEAD_MS)
@@ -250,20 +257,28 @@ class NoteGenerator {
             // Urutan prioritas pengisi: (1) Melodi sekunder -> (2) Drum/perkusi -> (3) Ritme lainnya
             val secMel = candidatesInGap.filter {
                 it.instrument == LeadInstrument.SECONDARY_MELODY &&
-                    it.confidence >= max(0.28f, minConfidence)
+                    it.confidence >= max(0.30f, minConfidence)
             }
-            val drums = candidatesInGap.filter {
-                (it.instrument == LeadInstrument.DRUMS || it.source == NoteSource.DRUM) &&
-                    if (finalLead.isEmpty()) {
-                        it.confidence >= 0.24f && max(it.strength, it.localProminence) >= minScore * 0.85f
-                    } else {
-                        it.confidence >= 0.40f && it.strength >= 0.36f
-                    }
+            val drums = if (isLongNonMelodicBreak) {
+                candidatesInGap.filter {
+                    (it.instrument == LeadInstrument.DRUMS || it.source == NoteSource.DRUM) &&
+                        if (!isMelodicSong) {
+                            it.confidence >= 0.24f && max(it.strength, it.localProminence) >= minScore * 0.85f
+                        } else {
+                            it.confidence >= 0.48f && it.strength >= 0.44f
+                        }
+                }
+            } else {
+                emptyList()
             }
-            val rhythm = candidatesInGap.filter {
-                it.instrument == LeadInstrument.RHYTHM_ACC &&
-                    it.confidence >= 0.34f &&
-                    max(it.strength, it.localProminence) >= minScore
+            val rhythm = if (isLongNonMelodicBreak) {
+                candidatesInGap.filter {
+                    it.instrument == LeadInstrument.RHYTHM_ACC &&
+                        it.confidence >= 0.38f &&
+                        max(it.strength, it.localProminence) >= minScore
+                }
+            } else {
+                emptyList()
             }
 
             val selectedRaw = when {
@@ -271,10 +286,13 @@ class NoteGenerator {
                 drums.isNotEmpty() -> drums
                 else -> rhythm
             }
+            if (selectedRaw.isEmpty()) continue
             val spacedFiller = spaceOnsetsKeepingStrongest(selectedRaw, max(minSpacingForDiff, 130L))
             // Keep short intro count-ins clean (Guitar Hero style) unless there is a sustained groove before lead entry
             val isShortIntroCountIn = !hasPrevLead && hasNextLead && seg.endMs <= 4500L && spacedFiller.size < 6
             if (isShortIntroCountIn) continue
+            // On melodic songs, never clutter a break with only 1-2 stray drum/rhythm blips
+            if (isMelodicSong && secMel.isEmpty() && spacedFiller.size < 3) continue
 
             val reasonText = seg.reason.ifBlank {
                 "Melodi utama tidak aktif → pengisi: ${selectedRaw.firstOrNull()?.instrument?.displayName ?: "Pengiring"}"

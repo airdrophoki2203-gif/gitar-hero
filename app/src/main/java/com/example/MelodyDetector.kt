@@ -484,26 +484,33 @@ object MelodyDetector {
             prevHarmSum = harmSum * 0.72f + prevHarmSum * 0.28f
 
             val rawAttack = f.melodyFlux * 0.56f + f.salienceFlux * 0.92f + harmonicRise * 0.12f
-            val baseMelChar = (
-                hRatioRaw * 0.28f +
-                    tonality * 0.22f +
-                    f.tonalPeakRatio * 0.14f +
-                    max(f.pitchConfidence, avgRingConf) * 0.26f +
-                    (melodyVsSub * melodyVsAir) * 0.10f
-                ).coerceIn(0f, 1f)
             val prelimDrumChar = (
                 pRatioRaw * 0.35f +
                     f.spectralFlatness * 0.30f +
                     (1f - melodyVsSub) * 0.23f +
                     (1f - f.pitchConfidence) * 0.12f
                 ).coerceIn(0f, 1f)
+            val bodyIdx1 = min(n - 1, i + 1)
+            val bodyIdx2 = min(n - 1, i + 2)
+            val bodyMinFlat = min(f.spectralFlatness, min(frames[bodyIdx1].spectralFlatness, frames[bodyIdx2].spectralFlatness))
+            val bodyMaxConf = max(f.pitchConfidence, max(avgRingConf, max(frames[bodyIdx1].pitchConfidence, frames[bodyIdx2].pitchConfidence)))
+            val bodyTonality = (1f - bodyMinFlat).coerceIn(0f, 1f)
+            val bodyMelodyChar = (
+                hRatioRaw * 0.24f +
+                    max(tonality, bodyTonality) * 0.26f +
+                    f.tonalPeakRatio * 0.12f +
+                    bodyMaxConf * 0.28f +
+                    (melodyVsSub * melodyVsAir) * 0.10f
+                ).coerceIn(0f, 1f)
             val percPenalty = when {
-                prelimDrumChar > baseMelChar + 0.14f && max(f.pitchConfidence, avgRingConf) < 0.60f -> 0.25f
-                f.spectralFlatness > 0.60f && f.pitchConfidence < 0.48f -> 0.30f
+                // Unpitched broadband snare/hi-hat crack (body stays flat & low-confidence!)
+                bodyMinFlat > 0.48f && bodyMaxConf < 0.44f -> 0.18f
+                prelimDrumChar > bodyMelodyChar + 0.22f && bodyMaxConf < 0.46f -> 0.28f
+                f.spectralFlatness > 0.68f && bodyMaxConf < 0.40f -> 0.22f
                 else -> 1.0f
             }
             val melodyAct = rawAttack *
-                (0.40f + melodyChar * 0.92f) *
+                (0.40f + bodyMelodyChar * 0.92f) *
                 (0.68f + ringPersistence * 0.32f) *
                 percPenalty
 
@@ -1109,7 +1116,7 @@ object MelodyDetector {
             if (t < startMs) continue
             if (t > endMs) break
             totalFrames++
-            if (contourHz[i] > 0f && frames[i].pitchConfidence >= 0.36f && frames[i].spectralFlatness < 0.48f) {
+            if (contourHz[i] > 0f && frames[i].pitchConfidence >= 0.30f && frames[i].spectralFlatness < 0.58f) {
                 activeFrames++
             }
         }

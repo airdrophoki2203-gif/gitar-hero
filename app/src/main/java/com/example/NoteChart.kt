@@ -517,7 +517,7 @@ data class NoteChart(
  * 2) Cache chart jadi & chart hasil edit manual (JSON) agar lagu langsung siap dimainkan.
  */
 object ChartStorage {
-    const val CACHE_VERSION = 11
+    const val CACHE_VERSION = 12
 
     private fun chartsDir(context: Context): File =
         File(context.filesDir, "charts").apply { if (!exists()) mkdirs() }
