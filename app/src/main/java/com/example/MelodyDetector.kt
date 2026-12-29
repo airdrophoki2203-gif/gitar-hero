@@ -606,8 +606,23 @@ object MelodyDetector {
         val refNorm = sqrt(refNormSq)
 
         val refPitch = contourHz[refIdx].takeIf { it > 0f } ?: base.primaryPitchHz
-        val energyFloor = baseEnergy * 0.28f
-        val maxLookAhead = min(frames.size - 1, startIdx + (2100f / hopMs).toInt())
+        val refSemiIdx = if (refPitch > 20f) {
+            (hzToMidi(refPitch) - BASE_MIDI + 0.5f).toInt().coerceIn(0, SEMITONE_COUNT - 1)
+        } else {
+            -1
+        }
+        fun pitchBinEnergy(bins: FloatArray, center: Int): Float {
+            if (center !in 0 until SEMITONE_COUNT) return 0f
+            var peak = bins[center]
+            if (center - 1 >= 0 && bins[center - 1] > peak) peak = bins[center - 1]
+            if (center + 1 < SEMITONE_COUNT && bins[center + 1] > peak) peak = bins[center + 1]
+            return peak
+        }
+        val refPitchEnergy = pitchBinEnergy(refBins, refSemiIdx)
+
+        val energyFloor = baseEnergy * 0.24f
+        val pitchEnergyFloor = refPitchEnergy * 0.28f
+        val maxLookAhead = min(frames.size - 1, startIdx + (2300f / hopMs).toInt())
         var idx = startIdx + 2
         var consecutiveDrop = 0
 
@@ -623,18 +638,27 @@ object MelodyDetector {
             }
             val sim = if (curNormSq > 1e-6f) dot / (refNorm * sqrt(curNormSq)) else 0f
 
+            // Only break for a genuine NEW melodic attack — ignore pure drum transients underneath a sustaining note!
+            val isTonalDominantAttack = cur.melodyFlux > cur.drumFlux * 0.65f
             val isNewNote = idx > startIdx + 5 &&
-                hpss[idx].melodyActivation > hpss[startIdx].melodyActivation * 0.74f &&
-                (cur.melodyFlux > base.melodyFlux * 0.68f || cur.salienceFlux > base.salienceFlux * 0.78f)
+                isTonalDominantAttack &&
+                hpss[idx].melodyActivation > hpss[startIdx].melodyActivation * 0.78f &&
+                (cur.melodyFlux > base.melodyFlux * 0.75f || cur.salienceFlux > base.salienceFlux * 0.85f)
             if (isNewNote) break
 
             val curPitch = contourHz[idx].takeIf { it > 0f } ?: cur.primaryPitchHz
             val pitchChanged = refPitch > 0f && curPitch > 0f &&
                 cur.pitchConfidence >= 0.44f &&
-                abs(ln(curPitch / refPitch)) > 0.145f // > ~2.5 semitone
+                abs(ln(curPitch / refPitch)) > 0.115f // > ~2.0 semitone
 
             val curEnergy = max(cur.melodyBandEnergy, cur.lowMidEnergy * 0.9f)
-            if (curEnergy < energyFloor || sim < 0.50f || pitchChanged) {
+            val targetPitchAlive = refSemiIdx >= 0 &&
+                refPitchEnergy > 0.08f &&
+                pitchBinEnergy(curBins, refSemiIdx) >= pitchEnergyFloor
+
+            // Keep sustain alive if either the mix spectrum matches OR the target fundamental pitch bin is still ringing strongly!
+            val spectrumAlive = sim >= 0.48f || targetPitchAlive
+            if (curEnergy < energyFloor || !spectrumAlive || pitchChanged) {
                 consecutiveDrop++
                 if (consecutiveDrop >= 3) break
             } else {
@@ -644,7 +668,7 @@ object MelodyDetector {
         }
 
         val lengthMs = (((idx - consecutiveDrop) - startIdx) * hopMs).toLong()
-        return if (lengthMs >= 280L) lengthMs.coerceAtMost(2200L) else 0L
+        return if (lengthMs >= 210L) lengthMs.coerceAtMost(2400L) else 0L
     }
 
     fun computeHarmonicProfile(

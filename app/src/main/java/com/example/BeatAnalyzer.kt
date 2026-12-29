@@ -1015,7 +1015,7 @@ class BeatAnalyzer {
             lowMidEnergy = sqrt(lowMidPwr),
             melodyBandEnergy = sqrt(melodyPwr),
             highAirEnergy = sqrt(highAirPwr),
-            melodyFlux = melodyFlux + max(0f, rms - prevRms) * 5.2f,
+            melodyFlux = melodyFlux,
             salienceFlux = salienceFlux,
             drumFlux = drumFlux + max(0f, rms - prevRms) * 10f,
             broadbandFlux = totalBroadFlux,
@@ -1136,8 +1136,8 @@ class BeatAnalyzer {
             val sLen = (sEnd - sStart + 1).coerceAtLeast(1)
             val sectionMelMean = (melEnergyPrefix[sEnd + 1] - melEnergyPrefix[sStart]) / sLen
             val sectionActMean = (melodyPrefix[sEnd + 1] - melodyPrefix[sStart]) / sLen
-            val localFloorRef = max(sectionActMean * 0.44f, mP98 * 0.012f)
-            val mThresh = max(mMean * 1.32f + localFloorRef, mP98 * 0.016f)
+            val localFloorRef = max(sectionActMean * 0.46f, mP98 * 0.018f)
+            val mThresh = max(mMean * 1.35f + localFloorRef, mP98 * 0.025f)
 
             val hScore = hpss[i].harmonicRatio
             val preFrame1 = frames[max(0, i - 1)]
@@ -1196,12 +1196,12 @@ class BeatAnalyzer {
             val samePitchVibratoRipple = gapSincePrevLead >= 110L &&
                 ((insidePrevHoldWindow && midiDiffFromPrev <= 1.25f && peakMelEnergy < preMelAvg * 1.30f && f.salienceFlux < 0.34f) ||
                     (gapSincePrevLead <= 620L && midiDiffFromPrev <= 0.65f && peakMelEnergy < preMelAvg * 1.18f && f.salienceFlux < 0.25f))
-            // Suppress spurious re-triggers on the exact same pitch caused by kick/snare bleed over a sustaining note
-            val samePitchDrumBleed = gapSincePrevLead in 110L..390L &&
-                midiDiffFromPrev <= 0.75f &&
-                f.drumFlux > f.melodyFlux * 0.65f &&
-                peakMelEnergy < preMelAvg * 1.45f &&
-                f.salienceFlux < 0.40f
+            // Suppress spurious re-triggers on the exact same pitch caused by kick/snare/bass bleed over a sustaining note.
+            // A genuine repeated pluck has strong tonal melodyFlux relative to drumFlux AND fresh salience rise.
+            val samePitchDrumBleed = gapSincePrevLead in 110L..430L &&
+                midiDiffFromPrev <= 0.90f &&
+                (f.drumFlux > f.melodyFlux * 0.45f || f.salienceFlux < 0.30f) &&
+                peakMelEnergy < preMelAvg * 1.55f
 
             if (mAct >= mThresh && localEnergyOk && notNoteOffClick && notPureKick && notPureNoise && isMelodicAttack && !samePitchVibratoRipple && !samePitchDrumBleed) {
                 val globalStrength = (mAct / mP98).coerceIn(0f, 1f)
@@ -1232,6 +1232,20 @@ class BeatAnalyzer {
                 val sustainMs = MelodyDetector.estimateMelodySustainMs(
                     frames, hpss, contourHz, i, hopMs, max(sectionMelMean, maxMelodyEnergy * 0.10f)
                 )
+
+                // Reject spurious same-pitch echo inside the previous note's sustain tail (drum/bass bleed or brass vibrato)
+                // while preserving genuine repeated staccato plucks (which have low drumFlux/sub-bass jump & real salience rise).
+                val bestMidiDiff = if (lastMelodyPitchHz > 0f && bestPitchHz > 0f) {
+                    abs(MelodyDetector.hzToMidi(bestPitchHz) - MelodyDetector.hzToMidi(lastMelodyPitchHz))
+                } else 99f
+                val drumOrBassSpiked = f.drumFlux > f.melodyFlux * 0.35f ||
+                    f.subBassEnergy > min(preFrame1.subBassEnergy, preFrame2.subBassEnergy) * 1.30f
+                val isSustainTailEcho = lastMelodySustainMs >= 180L &&
+                    gapSincePrevLead in 110L..(lastMelodySustainMs + 220L).coerceAtMost(850L) &&
+                    bestMidiDiff <= 0.85f &&
+                    sustainMs < 180L &&
+                    (drumOrBassSpiked || f.salienceFlux < 0.34f)
+                if (isSustainTailEcho) continue
 
                 val inst = MelodyDetector.classifyInstrument(
                     frames = frames,

@@ -272,6 +272,10 @@ class NoteGenerator {
                 else -> rhythm
             }
             val spacedFiller = spaceOnsetsKeepingStrongest(selectedRaw, max(minSpacingForDiff, 130L))
+            // Keep short intro count-ins clean (Guitar Hero style) unless there is a sustained groove before lead entry
+            val isShortIntroCountIn = !hasPrevLead && hasNextLead && seg.endMs <= 4500L && spacedFiller.size < 6
+            if (isShortIntroCountIn) continue
+
             val reasonText = seg.reason.ifBlank {
                 "Melodi utama tidak aktif → pengisi: ${selectedRaw.firstOrNull()?.instrument?.displayName ?: "Pengiring"}"
             }
@@ -305,6 +309,45 @@ class NoteGenerator {
             48f to 24f // default C3..C5 bila hanya drum
         }
 
+        // Susun rentang pitch per-frasa (60% lokal frasa + 40% global lagu) agar setiap riff/bagian
+        // mengalir ekspresif di 5 jalur seperti Guitar Hero namun tetap 100% monoton mengikuti pitch asli
+        // (nada naik -> lane kanan, nada turun -> lane kiri, nada sama -> lane sama persis).
+        val globalCenter = refLowMidi + refSpanMidi * 0.5f
+        val phraseRangeByTime = HashMap<Long, Pair<Float, Float>>()
+        if (finalLead.isNotEmpty()) {
+            val phrases = ArrayList<MutableList<DetectedOnset>>()
+            var curPhrase = mutableListOf(finalLead[0])
+            for (k in 1 until finalLead.size) {
+                val prev = finalLead[k - 1]
+                val cur = finalLead[k]
+                val gap = cur.timeMs - (prev.timeMs + max(0L, prev.sustainMs))
+                if (gap > 1100L || (cur.instrument != prev.instrument && gap >= 450L)) {
+                    phrases.add(curPhrase)
+                    curPhrase = mutableListOf(cur)
+                } else {
+                    curPhrase.add(cur)
+                }
+            }
+            phrases.add(curPhrase)
+            for (ph in phrases) {
+                val pMidis = ph.filter { it.pitchHz > 20f && it.pitchConfidence >= 0.14f }
+                    .map { MelodyDetector.hzToMidi(it.pitchHz) }
+                    .sorted()
+                val rangePair = if (pMidis.size >= 4) {
+                    val locLo = percentileValue(pMidis, 0.05f)
+                    val locHi = percentileValue(pMidis, 0.95f)
+                    val locSpan = max(locHi - locLo, 9f)
+                    val locCenter = (locLo + locHi) * 0.5f
+                    val blendedCenter = locCenter * 0.65f + globalCenter * 0.35f
+                    val blendedSpan = max(locSpan * 0.65f + refSpanMidi * 0.35f, 9f)
+                    (blendedCenter - blendedSpan * 0.5f) to blendedSpan
+                } else {
+                    refLowMidi to refSpanMidi
+                }
+                for (ev in ph) phraseRangeByTime[ev.timeMs] = rangePair
+            }
+        }
+
         // Susun Note akhir secara MURNI (tanpa penyeimbang warna, tanpa chord palsu!)
         val notes = ArrayList<Note>(combinedEvents.size)
         var nextId = 1L
@@ -314,10 +357,11 @@ class NoteGenerator {
             val chosenLane = if (onset.source == NoteSource.DRUM) {
                 mapDrumToLane(onset, maxLane)
             } else if (onset.pitchHz > 20f && onset.pitchConfidence >= 0.12f) {
+                val (localLow, localSpan) = phraseRangeByTime[onset.timeMs] ?: (refLowMidi to refSpanMidi)
                 mapPitchMidiToLane(
                     midi = MelodyDetector.hzToMidi(onset.pitchHz),
-                    refLowMidi = refLowMidi,
-                    refSpanMidi = refSpanMidi,
+                    refLowMidi = localLow,
+                    refSpanMidi = localSpan,
                     laneCount = laneCountActive,
                 )
             } else {
@@ -327,10 +371,10 @@ class NoteGenerator {
 
             // Sustain/hold note hanya dari durasi dering harmonik nyata nada melodi
             val nextEventTime = combinedEvents.getOrNull(idx + 1)?.timeMs ?: (analysis.durationMs - 150L)
-            val availableGap = (nextEventTime - eventTime - 70L).coerceAtLeast(0L)
-            val sustainMs = if (onset.source.isMelodic && !onset.isFiller && onset.sustainMs >= 280L && availableGap >= 230L) {
-                val minHold = if (difficulty == Difficulty.EASY) 360L else 260L
-                val rawHold = onset.sustainMs.coerceAtMost(availableGap).coerceAtMost(2200L)
+            val availableGap = (nextEventTime - eventTime - 60L).coerceAtLeast(0L)
+            val minHold = if (difficulty == Difficulty.EASY) 300L else 210L
+            val sustainMs = if (onset.source.isMelodic && !onset.isFiller && onset.sustainMs >= 210L && availableGap >= 180L) {
+                val rawHold = onset.sustainMs.coerceAtMost(availableGap).coerceAtMost(2400L)
                 if (rawHold >= minHold) rawHold else 0L
             } else {
                 0L
